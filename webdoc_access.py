@@ -49,7 +49,7 @@ import json
 import re
 from bisect import bisect_right
 
-from webdoc_auth import normalize_groups, normalize_group
+from webdoc_auth import normalize_groups, normalize_group, normalize_username
 
 # ---- markers ---------------------------------------------------------------
 ACCESS_TOKEN_RE = re.compile(r'<!--\s*access\s+(start|end)\b\s*(\{.*?\})?\s*-->', re.I | re.S)
@@ -68,14 +68,14 @@ UNPARSABLE = ("\x00unparsable",)
 
 # An author-written ```wd-restricted fence. Only the SERVER may emit one, so any
 # that arrives from a document is renamed before the real ones are inserted.
-FORGED_NOTICE_RE = re.compile(r'^([ ]{0,3}(?:`{3,}|~{3,}))[ \t]*' + REDACTED_LANG + r'\b', re.M)
+FORGED_NOTICE_RE = re.compile(r'^([ ]{0,3}(?:`{3,}|~{3,}))[ \t]*' + REDACTED_LANG + r'\b', re.M | re.I)
 
 # A document's own <!--meta {...}--> header. It is split off before any fence
 # scan: the header is JSON, and a value inside it that happens to begin with ```
 # would otherwise open a phantom code fence that swallowed every access marker in
 # the file - silently disabling redaction for that whole document. The `{` right
 # after `meta` is what distinguishes a header from a <!--meta start ...--> block.
-DOC_HEADER_RE = re.compile(r'^﻿?\s*<!--\s*meta\s*\{.*?\}\s*-->', re.S)
+DOC_HEADER_RE = re.compile(r'^﻿?\s*<!--\s*meta\s*\{.*?\}\s*-->', re.S | re.I)
 
 
 def split_header(text):
@@ -136,6 +136,18 @@ def _code_span_ranges(text):
     return [(m.start(), m.end()) for m in INLINE_CODE_RE.finditer(str(text))]
 
 
+def _normalize_users(raw):
+    """Normalise a list/string of usernames -> sorted tuple, None if absent, or UNPARSABLE on empty/bad type."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return UNPARSABLE
+    out = sorted({normalize_username(u) for u in raw if isinstance(u, str) and normalize_username(u)})
+    return tuple(out) if out else UNPARSABLE
+
+
 # ---- access specs ----------------------------------------------------------
 def normalize_access(raw):
     """Normalise one `access` object into the canonical internal shape.
@@ -147,8 +159,9 @@ def normalize_access(raw):
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        return {"read": UNPARSABLE, "write": UNPARSABLE, "hidden": False,
-                "propagate": True, "inherit": True, "label": "", "malformed": True}
+        return {"read": UNPARSABLE, "write": UNPARSABLE,
+                "readUsers": UNPARSABLE, "writeUsers": UNPARSABLE,
+                "hidden": False, "propagate": True, "inherit": True, "label": "", "malformed": True}
     read = raw.get("read", None)
     write = raw.get("write", None)
     # A bare list or string is shorthand for read.
@@ -156,9 +169,13 @@ def normalize_access(raw):
         read = [read]
     if isinstance(write, str):
         write = [write]
+    read_users = _normalize_users(raw.get("readUsers", None))
+    write_users = _normalize_users(raw.get("writeUsers", None))
     spec = {
-        "read": normalize_groups(read) if isinstance(read, list) else None,
-        "write": normalize_groups(write) if isinstance(write, list) else None,
+        "read": normalize_groups(read) if isinstance(read, list) else (UNPARSABLE if read is not None else None),
+        "write": normalize_groups(write) if isinstance(write, list) else (UNPARSABLE if write is not None else None),
+        "readUsers": read_users,
+        "writeUsers": write_users,
         "hidden": bool(raw.get("hidden", False)),
         "propagate": bool(raw.get("propagate", True)),
         "inherit": bool(raw.get("inherit", True)),
@@ -172,13 +189,15 @@ def normalize_access(raw):
         spec["read"] = UNPARSABLE
     if spec["write"] is not None and not spec["write"]:
         spec["write"] = UNPARSABLE
-    # "hidden" with no read list used to be a no-op: visibility() short-circuits
+    # "hidden" with no read list/users used to be a no-op: visibility() short-circuits
     # on read is None and returns FULL, so the page stayed public. Ticking "hide
     # completely" is an unambiguous intent to restrict, so it now means
-    # administrators only unless a read list says otherwise.
-    if spec["hidden"] and spec["read"] is None:
+    # administrators only unless a read list or readUsers says otherwise.
+    if spec["hidden"] and spec["read"] is None and spec["readUsers"] is None:
         spec["read"] = UNPARSABLE
-    if spec["read"] is None and spec["write"] is None and not spec["hidden"]:
+    if (spec["read"] is None and spec["write"] is None
+            and spec["readUsers"] is None and spec["writeUsers"] is None
+            and not spec["hidden"]):
         # An access block that restricts nothing still matters for `inherit:false`
         # (an explicit opt-out of a parent's lock); otherwise it is a no-op.
         if spec["inherit"]:
@@ -190,8 +209,9 @@ def malformed_access():
     """The spec for a document whose metadata header could not be parsed:
     administrators only. Used where "we do not know what this page declared" must
     not be allowed to mean "it declared nothing"."""
-    return {"read": UNPARSABLE, "write": UNPARSABLE, "hidden": False,
-            "propagate": False, "inherit": False, "label": "", "malformed": True}
+    return {"read": UNPARSABLE, "write": UNPARSABLE,
+            "readUsers": UNPARSABLE, "writeUsers": UNPARSABLE,
+            "hidden": False, "propagate": False, "inherit": False, "label": "", "malformed": True}
 
 
 def doc_access_from_meta(meta):
@@ -255,8 +275,9 @@ def parse_section_regions(body):
                 # Writing an access marker is an unambiguous intent to restrict, so
                 # one that names no read groups is an authoring error and fails
                 # CLOSED (administrators only) rather than publishing the section.
-                if spec is None or spec.get("read") is None:
-                    spec = dict(spec or {"write": None, "hidden": False, "propagate": True,
+                if spec is None or (spec.get("read") is None and spec.get("readUsers") is None):
+                    spec = dict(spec or {"write": None, "readUsers": None, "writeUsers": None,
+                                         "hidden": False, "propagate": True,
                                          "inherit": True, "label": "", "malformed": False})
                     spec["read"] = UNPARSABLE
                 open_spec = spec
@@ -320,6 +341,8 @@ def compute_effective(explicit, edges, doc_ids):
         eff[did] = {
             "read": spec["read"] if spec else None,
             "write": spec["write"] if spec else None,
+            "readUsers": spec.get("readUsers") if spec else None,
+            "writeUsers": spec.get("writeUsers") if spec else None,
             "hidden": bool(spec["hidden"]) if spec else False,
             "explicit": bool(spec),
             "inheritedFrom": (),
@@ -337,9 +360,11 @@ def compute_effective(explicit, edges, doc_ids):
     # Seed the worklist with every document that has something to propagate.
     queue = [d for d in doc_ids
              if explicit.get(d) and explicit[d].get("propagate", True)
-             and (explicit[d]["read"] is not None or explicit[d]["write"] is not None or explicit[d]["hidden"])]
+             and (explicit[d]["read"] is not None or explicit[d]["write"] is not None
+                  or explicit[d].get("readUsers") is not None or explicit[d].get("writeUsers") is not None
+                  or explicit[d]["hidden"])]
     # Terminates without an iteration cap: every field only ever grows toward a
-    # finite ceiling (the group universe), and a neighbour is re-queued ONLY when
+    # finite ceiling (the group/user universe), and a neighbour is re-queued ONLY when
     # something actually changed - so a `next` cycle converges instead of looping.
     while queue:
         cur = queue.pop()
@@ -348,8 +373,8 @@ def compute_effective(explicit, edges, doc_ids):
             spec = explicit.get(nxt)
             if spec and not spec.get("inherit", True):
                 continue                          # explicit opt-out of inheritance
-            declares_read = bool(spec and spec["read"] is not None)
-            declares_write = bool(spec and spec["write"] is not None)
+            declares_read = bool(spec and (spec["read"] is not None or spec.get("readUsers") is not None))
+            declares_write = bool(spec and (spec["write"] is not None or spec.get("writeUsers") is not None))
             target = eff[nxt]
             changed = False
             # A field is inherited only when the child does not declare its own.
@@ -358,10 +383,20 @@ def compute_effective(explicit, edges, doc_ids):
                 if merged != target["read"]:
                     target["read"] = merged
                     changed = True
+            if not declares_read and src["readUsers"] is not None:
+                merged = _merge(target["readUsers"], src["readUsers"])
+                if merged != target["readUsers"]:
+                    target["readUsers"] = merged
+                    changed = True
             if not declares_write and src["write"] is not None:
                 merged = _merge(target["write"], src["write"])
                 if merged != target["write"]:
                     target["write"] = merged
+                    changed = True
+            if not declares_write and src["writeUsers"] is not None:
+                merged = _merge(target["writeUsers"], src["writeUsers"])
+                if merged != target["writeUsers"]:
+                    target["writeUsers"] = merged
                     changed = True
             # `hidden` rides along with an inherited read lock; a child that
             # declares its own read governs its own visibility.
@@ -378,7 +413,8 @@ def compute_effective(explicit, edges, doc_ids):
     return eff
 
 
-UNRESTRICTED = {"read": None, "write": None, "hidden": False, "explicit": False, "inheritedFrom": ()}
+UNRESTRICTED = {"read": None, "write": None, "readUsers": None, "writeUsers": None,
+                "hidden": False, "explicit": False, "inheritedFrom": ()}
 
 
 # ---- decisions -------------------------------------------------------------
@@ -395,14 +431,17 @@ def visibility(cfg, principal, eff):
     if principal.admin:
         return FULL
     read = eff.get("read")
+    read_users = eff.get("readUsers")
     # The sign-in wall comes FIRST. Without this an `anonymousGroups` entry would
     # let a signed-out visitor through a group match on a RESTRICTED page while
     # unrestricted pages still demanded a sign-in - exactly backwards.
     if not principal.authenticated and not cfg.public_read:
         return LOCKED
-    if read is None:
+    if read is None and read_users is None:
         return FULL
-    if principal.groups & frozenset(read):
+    if read and (principal.groups & frozenset(read)):
+        return FULL
+    if principal.authenticated and read_users and normalize_username(principal.username) in read_users:
         return FULL
     return HIDDEN if eff.get("hidden") else LOCKED
 
@@ -422,15 +461,21 @@ def can_write(cfg, principal, eff):
         return False
     if not can_read(cfg, principal, eff):
         return False
-    write = (eff or UNRESTRICTED).get("write")
-    if write is None:
+    eff = eff or UNRESTRICTED
+    write = eff.get("write")
+    write_users = eff.get("writeUsers")
+    if write is None and write_users is None:
         # No explicit write ACL: config decides whether every signed-in account
         # may edit (the default, matching the pre-accounts behaviour) or only
         # named groups.
         if cfg.write_groups is None:
             return True
         return bool(principal.groups & frozenset(cfg.write_groups))
-    return bool(principal.groups & frozenset(write))
+    if write and (principal.groups & frozenset(write)):
+        return True
+    if write_users and normalize_username(principal.username) in write_users:
+        return True
+    return False
 
 
 def can_edit_acl(cfg, principal):
@@ -447,14 +492,19 @@ def can_edit_acl(cfg, principal):
 
 
 def can_see_section(cfg, principal, spec):
-    """Section-level read decision. A section with no `read` list is visible to
+    """Section-level read decision. A section with no `read`/`readUsers` list is visible to
     anyone already allowed to read the document."""
     if not cfg.enabled or principal.admin:
         return True
     read = (spec or {}).get("read")
-    if read is None:
+    read_users = (spec or {}).get("readUsers")
+    if read is None and read_users is None:
         return True
-    return bool(principal.groups & frozenset(read))
+    if read and (principal.groups & frozenset(read)):
+        return True
+    if principal.authenticated and read_users and normalize_username(principal.username) in read_users:
+        return True
+    return False
 
 
 class Gate:
@@ -612,6 +662,8 @@ def _canonical_spec(spec):
     return {
         "read": list(spec.get("read") or []) if spec.get("read") is not None else None,
         "write": list(spec.get("write") or []) if spec.get("write") is not None else None,
+        "readUsers": list(spec.get("readUsers") or []) if spec.get("readUsers") is not None else None,
+        "writeUsers": list(spec.get("writeUsers") or []) if spec.get("writeUsers") is not None else None,
         "hidden": bool(spec.get("hidden")),
         "propagate": bool(spec.get("propagate", True)),
         "inherit": bool(spec.get("inherit", True)),

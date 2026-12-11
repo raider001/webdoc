@@ -206,13 +206,17 @@ before you share the site.
    python -B bootstrap_admin.py --config config.json --username admin
    ```
 
-3. Start the server and sign in. Administrators add accounts and assign groups
-   from the accounts panel in the app.
+3. Start the server and sign in. Administrators click **Admin** in the header
+   (or **Admin Console…** in the account menu) to create and delete documents,
+   set per-document group and individual user permissions, manage accounts, and
+   restore deleted documents from Trash.
 
-4. Lock a page down with an `access` rule in its metadata, for example
-   `"access": {"read": ["staff"]}`. The rule also covers the pages that follow it
-   (its `next` chain). The bundled manual's **Set up accounts** how-to covers
-   rules in detail.
+4. Lock a page down with an `access` rule in its metadata — either via **Admin
+   → Documents & Permissions** or directly in the document header, for example
+   `"access": {"read": ["staff"], "readUsers": ["alex"], "writeUsers": ["alex"]}`.
+   The rule also covers the pages that follow it (its `next` chain). The bundled
+   manual's **Set up accounts** how-to covers rules, Email OTP, and TOTP 2FA in
+   detail.
 
 Accounts are stored in `.webdoc-auth/users.json` (change it with
 `auth.usersFile`). Keep that folder private and out of version control. It
@@ -232,6 +236,8 @@ Other `auth` keys you may want:
 | `passwordMinLength` | `10` | Minimum password length. |
 | `cookieSecure` | `false` | **Set `true` when the site is served over HTTPS.** |
 | `trustedProxies` | `[]` | Reverse proxies whose `X-Forwarded-For` header is believed. |
+| `loginMode` | `"password"` | `"password"`, `"email_otp"`, or `"both"`. |
+| `totp` | `"off"` | TOTP 2FA policy: `"off"`, `"admins"`, or `"all"`. Set `WEBDOC_AUTH_KEY` in the environment to encrypt TOTP secrets at rest. |
 
 The configuration reference in the manual (**Reference → Configuration**)
 lists every key.
@@ -355,7 +361,11 @@ reach it. To share it:
 4. **Put HTTPS in front.** The server speaks plain HTTP. Run it behind a
    reverse proxy (nginx, Caddy, IIS) that terminates TLS. Then set
    `"servedOverHttps": true`, `"auth": { "cookieSecure": true, ... }` and, if the
-   proxy is on another machine, `"trustedProxies": ["<proxy address>"]`.
+   proxy is on another machine, `"trustedProxies": ["<proxy address>"]`. If your
+   reverse proxy applies rate limiting, keep `/api/auth/` strict (`10r/m`) while
+   allowing enough burst capacity on the app shell (e.g. `rate=60r/s`,
+   `burst=200 nodelay`, as in `deploy/nginx.conf.example`) so parallel ES module
+   fetches succeed on cold loads.
 
 To keep it running after you log out, run it as a service: a systemd unit on
 Linux, or a scheduled task or NSSM service on Windows. Use the same command

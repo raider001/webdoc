@@ -5,15 +5,54 @@ No HTTP, third party dependency, unbounded response, or dynamic SQL from callers
 """
 import base64
 import hashlib
+import hmac
 import json
 import math
+import secrets
 import sqlite3
+import struct
 import itertools
 from datetime import datetime
 from pathlib import Path
 
 SMALL_ROWS = 2000
 PAGE_ROWS = 100
+
+_CURSOR_KEY = secrets.token_bytes(32)
+
+
+def _cursor_xor(nonce, data):
+    out = bytearray(len(data))
+    blk = 0
+    pos = 0
+    while pos < len(data):
+        ks = hashlib.sha256(_CURSOR_KEY + b"c" + nonce + struct.pack(">I", blk)).digest()
+        take = min(len(ks), len(data) - pos)
+        for i in range(take):
+            out[pos + i] = data[pos + i] ^ ks[i]
+        pos += take
+        blk += 1
+    return bytes(out)
+
+
+def _seal_cursor(obj):
+    raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    nonce = secrets.token_bytes(12)
+    ct = _cursor_xor(nonce, raw)
+    tag = hmac.new(_CURSOR_KEY, b"t" + nonce + ct, hashlib.sha256).digest()[:16]
+    return base64.urlsafe_b64encode(nonce + tag + ct).decode("ascii")
+
+
+def _open_cursor(token):
+    s = str(token)
+    raw = base64.urlsafe_b64decode(s.encode("ascii"))
+    if base64.urlsafe_b64encode(raw).decode("ascii") != s or len(raw) < 29:
+        raise ValueError("invalid cursor")
+    nonce, tag, ct = raw[:12], raw[12:28], raw[28:]
+    expected = hmac.new(_CURSOR_KEY, b"t" + nonce + ct, hashlib.sha256).digest()[:16]
+    if not hmac.compare_digest(tag, expected):
+        raise ValueError("invalid cursor")
+    return json.loads(_cursor_xor(nonce, ct).decode("utf-8"))
 
 def key(value, fmt='text'):
     if isinstance(value, dict):
@@ -169,7 +208,7 @@ class Tables:
         signature=hashlib.sha256(json.dumps([dataset,filters,sort,search]).encode()).hexdigest()[:16]
         restart=False
         if cursor:
-            try: cur=json.loads(base64.urlsafe_b64decode(cursor))
+            try: cur=_open_cursor(cursor)
             except Exception as e: raise ValueError('invalid cursor') from e
             if cur['q']!=signature: raise ValueError('cursor belongs to another query')
             restart=cur['g']!=generation
@@ -187,15 +226,19 @@ class Tables:
         try:
             rows=self.c.execute(f'SELECT payload,owner,{",".join(c for c,_ in order)} FROM {self.name(dataset)}'+(' WHERE '+' AND '.join(clauses) if clauses else '')+' ORDER BY '+','.join(f'{c} {d}' for c,d in order)+' LIMIT ?',args+[min(budget,int(limit)+1) if gate is None else budget]).fetchall()
         finally: self.c.set_progress_handler(None,0)
-        out=[]; last=None; more=False
+        out=[]; last_visible=None; last_scanned=None; more=False
         for r in rows:
-            if gate and r['owner'] and not gate(r['owner']): last=r; continue
+            last_scanned=r
+            if gate is not None:
+                # Fail closed: rows without an owner are withheld when ACL gating is active.
+                if not r['owner'] or not gate(r['owner']): continue
             if len(out)>=int(limit): more=True; break
-            out.append(json.loads(r['payload'])); last=r
-        if gate and len(rows)==budget: more=True
+            out.append(json.loads(r['payload'])); last_visible=r
+        if gate is not None and len(rows)==budget and not more: more=True
         token=None
-        if more and last:
-            token=base64.urlsafe_b64encode(json.dumps({'q':signature,'g':generation,'k':[last[c] for c,_ in order]}).encode()).decode()
+        anchor = last_visible if (len(out)>=int(limit) and last_visible is not None) else (last_scanned if len(rows)==budget else None)
+        if more and anchor is not None:
+            token=_seal_cursor({'q':signature,'g':generation,'k':[anchor[c] for c,_ in order]})
         return {'columns':keys,'rows':out,'next':token,'generation':generation,'restarted':restart}
 
     def count(self,dataset,filters=()):

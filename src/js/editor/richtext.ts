@@ -59,6 +59,7 @@ export function attachInlineToolbar(ed: HTMLElement) {
     });
   });
   ed.addEventListener('blur', () => setTimeout(() => { if (sharedBar && !sharedBar.matches(':hover')) sharedBar.style.display = 'none'; }, 150));
+  ed.addEventListener('paste', e => handleImagePaste(ed, e));
   ed.addEventListener('keydown', e => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); addLink(); }
     if (e.key === 'Enter' && e.shiftKey && !e.defaultPrevented && !e.isComposing) { e.preventDefault(); insertBreak(ed); }
@@ -200,6 +201,153 @@ let imageResolver: ((url: string) => (string | null | undefined)) | null = null;
  * @param fn resolves a relative image src for DISPLAY
  */
 export function setImageResolver(fn: (url: string) => (string | null | undefined)) { imageResolver = (typeof fn === 'function') ? fn : null; }
+
+export interface ImageUploadResult {
+  src: string;
+  url: string;
+}
+type ImageUploader = (blob: Blob, filename?: string) => Promise<ImageUploadResult>;
+let imageUploader: ImageUploader | null = null;
+const pendingUploads = new Set<Promise<unknown>>();
+
+export function setImageUploader(fn: ImageUploader | null): void {
+  imageUploader = typeof fn === 'function' ? fn : null;
+}
+
+export function hasPendingImageUploads(): boolean {
+  return pendingUploads.size > 0;
+}
+
+export async function waitForPendingImageUploads(): Promise<void> {
+  while (pendingUploads.size > 0) {
+    await Promise.allSettled([...pendingUploads]);
+  }
+}
+
+/** Decode a base64 data:image/... URI directly to a Blob without fetch() (stays CSP connect-src 'self' safe). */
+export function dataUrlToBlob(dataUrl: string): Blob | null {
+  const m = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i.exec(dataUrl.trim());
+  if (!m) return null;
+  try {
+    const bin = atob(m[2].replace(/\s+/g, ''));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: m[1].toLowerCase() });
+  } catch {
+    return null;
+  }
+}
+
+export async function srcToBlob(src: string): Promise<Blob | null> {
+  if (/^data:image\//i.test(src)) return dataUrlToBlob(src);
+  if (/^blob:/i.test(src)) {
+    const r = await fetch(src);
+    return r.ok ? await r.blob() : null;
+  }
+  return null;
+}
+
+function trackUpload<T>(p: Promise<T>): Promise<T> {
+  pendingUploads.add(p);
+  p.finally(() => pendingUploads.delete(p));
+  return p;
+}
+
+function insertImageAtCaret(host: HTMLElement, img: HTMLImageElement): void {
+  const sel = window.getSelection();
+  if (sel && sel.rangeCount) {
+    const range = sel.getRangeAt(0);
+    if (host.contains(range.commonAncestorContainer)) {
+      range.deleteContents();
+      range.insertNode(img);
+      range.setStartAfter(img);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return;
+    }
+  }
+  host.appendChild(img);
+}
+
+function uploadAndApplyImg(host: HTMLElement, img: HTMLImageElement, blob: Blob, filename?: string, previewUrl?: string): void {
+  const uploader = imageUploader;
+  if (!uploader) return;
+  img.setAttribute('data-uploading', '1');
+  void trackUpload(
+    uploader(blob, filename).then(res => {
+      img.setAttribute('data-mdsrc', res.src);
+      img.setAttribute('src', res.url);
+      img.removeAttribute('data-uploading');
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      fireInput(host);
+    }).catch(() => {
+      img.removeAttribute('data-uploading');
+      if (!img.getAttribute('alt')) img.setAttribute('alt', '[image upload failed]');
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      fireInput(host);
+    })
+  );
+}
+
+function handleImagePaste(host: HTMLElement, e: ClipboardEvent): void {
+  const cd = e.clipboardData;
+  if (!cd || !imageUploader) return;
+
+  // 1. Raw image file(s) on clipboard (screenshots, snipping tool, "Copy image", file paste)
+  const imageFiles: File[] = [];
+  if (cd.items && cd.items.length) {
+    for (const item of Array.from(cd.items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) imageFiles.push(f);
+      }
+    }
+  } else if (cd.files && cd.files.length) {
+    for (const f of Array.from(cd.files)) {
+      if (f.type.startsWith('image/')) imageFiles.push(f);
+    }
+  }
+
+  if (imageFiles.length) {
+    e.preventDefault();
+    for (const file of imageFiles) {
+      const previewUrl = URL.createObjectURL(file);
+      const img = document.createElement('img');
+      img.setAttribute('src', previewUrl);
+      img.setAttribute('alt', '');
+      insertImageAtCaret(host, img);
+      fireInput(host);
+      uploadAndApplyImg(host, img, file, file.name, previewUrl);
+    }
+    return;
+  }
+
+  // 2. Pasted rich HTML containing inline <img src="data:image/..."> or <img src="blob:...">
+  queueMicrotask(() => {
+    if (!host.isConnected || !imageUploader) return;
+    host.querySelectorAll<HTMLImageElement>('img').forEach(img => {
+      if (img.getAttribute('data-uploading') || img.getAttribute('data-mdsrc')) return;
+      const src = (img.getAttribute('src') || '').trim();
+      if (!/^(?:data:image\/|blob:)/i.test(src)) return;
+      img.setAttribute('data-uploading', '1');
+      void trackUpload(
+        srcToBlob(src).then(blob => {
+          if (!blob || !imageUploader) return;
+          return imageUploader(blob).then(res => {
+            img.setAttribute('data-mdsrc', res.src);
+            img.setAttribute('src', res.url);
+            img.removeAttribute('data-uploading');
+            fireInput(host);
+          });
+        }).catch(() => {
+          img.removeAttribute('data-uploading');
+          fireInput(host);
+        })
+      );
+    });
+  });
+}
 function addImage() {
   const sel = window.getSelection();
   if (!sel || !sel.rangeCount) return;

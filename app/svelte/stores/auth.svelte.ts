@@ -35,6 +35,8 @@ import type { AuthPolicy, CurrentUser } from '/js/auth.js';
 export interface AdminUser {
   username: string;
   displayName?: string;
+  email?: string;
+  totpEnabled?: boolean;
   groups?: string[];
   admin?: boolean;
   disabled?: boolean;
@@ -51,6 +53,12 @@ export interface AuthView {
   allowRegistration: boolean;
   /** a new account cannot sign in until approved */
   requireApproval: boolean;
+  /** password, email_otp, or both */
+  loginMode: 'password' | 'email_otp' | 'both';
+  /** off, optional, admins, or required */
+  totp: 'off' | 'optional' | 'admins' | 'required';
+  /** MCP endpoint enabled */
+  mcpEnabled: boolean;
   /** quoted to the visitor on the register form */
   passwordMinLength: number;
 }
@@ -61,6 +69,9 @@ export const authView: AuthView = $state({
   needsBootstrap: false,
   allowRegistration: false,
   requireApproval: false,
+  loginMode: 'password',
+  totp: 'optional',
+  mcpEnabled: false,
   passwordMinLength: 10,
 });
 
@@ -81,6 +92,9 @@ function pull(): void {
   authView.needsBootstrap = auth.needsBootstrap;
   authView.allowRegistration = !!policy.allowRegistration;
   authView.requireApproval = !!policy.requireApproval;
+  authView.loginMode = policy.loginMode || 'password';
+  authView.totp = policy.totp || 'optional';
+  authView.mcpEnabled = !!auth.mcpEnabled;
   authView.passwordMinLength = policy.passwordMinLength || 10;
 }
 

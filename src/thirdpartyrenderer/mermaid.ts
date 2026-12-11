@@ -88,7 +88,9 @@ registerBlockRenderer('mermaid', async (source) => {
   const svg = (result && typeof result === 'object') ? result.svg : result;
   const wrap = document.createElement('div');
   wrap.className = 'mermaid-diagram';
-  wrap.innerHTML = String(svg || ''); // scrubbed by the core renderBlocks stage after mount
+  // Parse inertly via DOMParser before attaching to a live container.
+  const parsed = new DOMParser().parseFromString(String(svg || ''), 'text/html');
+  while (parsed.body.firstChild) wrap.appendChild(parsed.body.firstChild);
   // Render the SVG at its natural size and let the pan/zoom viewport own display
   // sizing: it fits the diagram to the frame initially, then the reader zooms and
   // pans. Pinning the width to the natural (viewBox) width gives the viewport a

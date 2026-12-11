@@ -1,0 +1,46 @@
+# Caddy 2 Reverse Proxy for WebDocs (automatic HTTPS + HTTP/3 + strict X-Forwarded-For)
+#
+# Replace docs.example.com with your domain and point its A/AAAA records here.
+# WebDocs listens only on 127.0.0.1:8000 inside the Docker host.
+
+docs.example.com {
+    encode zstd gzip
+
+    # Cap upload/request size slightly above WebDocs' maxImageBodyBytes (10 MiB)
+    request_body {
+        max_size 12MB
+    }
+
+    # Block dotfiles and internal metadata paths at the edge as defense in depth
+    @blocked path_regexp blocked (^|/)(\.|\.webdoc-)
+    respond @blocked 404
+
+    # Integrated Streamable HTTP MCP endpoint: disable response buffering and
+    # enforce strict timeout/origin forwarding.
+    handle /mcp {
+        reverse_proxy 127.0.0.1:8000 {
+            flush_interval -1
+            header_up Host {http.request.host}
+            # Overwrite X-Forwarded-For with real client socket IP (never trust client header)
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto https
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 30s
+            }
+        }
+    }
+
+    # Application + API
+    handle {
+        reverse_proxy 127.0.0.1:8000 {
+            header_up Host {http.request.host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto https
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 30s
+            }
+        }
+    }
+}

@@ -53,6 +53,15 @@ export function safeUrl(value: string): boolean {
 }
 
 /**
+ * Strict external-navigation URL allowlist for window.open() sinks: permits
+ * ONLY http:, https:, and mailto: after stripping control characters/whitespace.
+ */
+export function safeExternalUrl(value: string): boolean {
+  const v = String(value || '').replace(/[\u0000-\u0020\u007f-\u009f]+/g, '').trim();
+  return /^(https?:\/\/|mailto:)/i.test(v);
+}
+
+/**
  * Replace `el` with its own children (used for elements that are unknown but
  * harmless, so their content is kept while the wrapping tag itself is
  * discarded).

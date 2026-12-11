@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""webdoc_auth.py - stdlib-only accounts, sessions and request authentication.
+"""webdoc_auth.py - stdlib-only accounts, sessions, Email OTP, and TOTP 2FA.
 
 Companion to serve.py / webdoc_index.py, written against the same constraints:
 Python standard library ONLY (no third-party packages, no Node, no build step).
-It owns four things and nothing else:
+It owns:
 
-  * UserStore     - the on-disk account file (JSON), PBKDF2 password hashing.
-  * SessionStore  - in-memory session tokens (never persisted: a restart signs
-                    everyone out, which is the safe default for a doc server).
-  * RateLimiter   - per-IP and per-username backoff for login / registration.
-  * AuthConfig    - the parsed `auth` block of config.json + the Principal type
-                    every access decision in webdoc_access.py is made against.
+  * UserStore      - on-disk account file (JSON), scrypt/PBKDF2 password hashing,
+                     unique emails, and encrypted-at-rest TOTP 2FA + recovery codes.
+  * SessionStore   - in-memory session tokens (SHA-256 keyed).
+  * OtpStore       - in-memory 8-digit CSPRNG email login codes (SHA-256 keyed,
+                     10m TTL, single-use, 5-attempt cap, 60s resend cooldown).
+  * ChallengeStore - in-memory short-lived 2FA login challenge tokens.
+  * RateLimiter    - atomic reservation + sliding-window failure limiter.
+  * AuthConfig     - parsed `auth` block + Principal.
 
 Authorisation (who may read/modify WHICH document) lives in webdoc_access.py;
-this module only answers "who is this request".
+this module answers "who is this request".
 
 DISABLED BY DEFAULT. With no `auth` block in config.json, AuthConfig.enabled is
-False and serve.py behaves exactly as it did before accounts existed - anonymous
-callers get full read AND write access. Nothing here is on the request path
-until an operator opts in.
+False and serve.py behaves as before unless bound publicly.
 """
 import base64
 import hashlib
@@ -27,37 +27,52 @@ import json
 import os
 import re
 import secrets
+import struct
 import threading
 import time
+import urllib.parse
+
+import webdoc_mail
 
 # ---- cookie / header names -------------------------------------------------
 SESSION_COOKIE = "wd_session"
 CSRF_COOKIE = "wd_csrf"            # readable by JS on purpose (double-submit)
+HOST_SESSION_COOKIE = "__Host-wd_session"
+HOST_CSRF_COOKIE = "__Host-wd_csrf"
 CSRF_HEADER = "X-WebDoc-CSRF"
 
+
+def session_cookie_name(secure=False):
+    return HOST_SESSION_COOKIE if secure else SESSION_COOKIE
+
+
+def csrf_cookie_name(secure=False):
+    return HOST_CSRF_COOKIE if secure else CSRF_COOKIE
+
+
 # ---- password hashing ------------------------------------------------------
-# PBKDF2-HMAC-SHA256 via hashlib (OpenSSL-backed C implementation). Chosen over
-# scrypt/argon2 for portability: hashlib.scrypt needs an OpenSSL build that
-# exposes it, and argon2 is third-party. Iterations are configurable so an
-# operator can trade login latency for cost.
+# Prefer memory-hard hashlib.scrypt when OpenSSL exposes it; fall back to
+# OWASP-aligned PBKDF2-HMAC-SHA256 (600,000 iterations). Both verify in
+# constant time, and legacy PBKDF2 hashes transparently upgrade on login.
 HASH_SCHEME = "pbkdf2_sha256"
-DEFAULT_ITERATIONS = 210000
+SCRYPT_SCHEME = "scrypt"
+DEFAULT_ITERATIONS = 600000
 MIN_ITERATIONS = 50000
+DEFAULT_SCRYPT_N = 16384
+DEFAULT_SCRYPT_R = 8
+DEFAULT_SCRYPT_P = 1
 SALT_BYTES = 16
 KEY_BYTES = 32
+HAS_SCRYPT = hasattr(hashlib, "scrypt")
 
-# Passwords longer than this are rejected outright rather than hashed: PBKDF2
-# cost does not grow with input length, but accepting unbounded input is free
-# memory pressure for an attacker.
+# Concurrency cap on slow password hashing to prevent CPU exhaustion bursts.
+HASH_SEMAPHORE = threading.BoundedSemaphore(max(2, min(8, (os.cpu_count() or 2))))
+
 MAX_PASSWORD_LENGTH = 1024
 
 USERNAME_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9._-]{1,30}[A-Za-z0-9])$')
 GROUP_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9 ._-]{0,30}[A-Za-z0-9]$')
 CONTROL_RE = re.compile(r'[\x00-\x1f\x7f]')
-# The exact shape of a token this module issues (secrets.token_urlsafe). Used to
-# validate a token handed BACK by a client before it is written into a Set-Cookie
-# header - it is attacker-controlled, and a stray ';' there injects cookie
-# attributes.
 TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{16,128}$')
 
 
@@ -69,47 +84,236 @@ def b64d(text):
     return base64.b64decode(text.encode("ascii"))
 
 
-def hash_password(password, iterations=DEFAULT_ITERATIONS, salt=None):
-    """-> 'pbkdf2_sha256$<iterations>$<salt_b64>$<key_b64>'."""
-    iterations = max(MIN_ITERATIONS, int(iterations))
+def hash_password(password, iterations=DEFAULT_ITERATIONS, salt=None, scheme=None):
+    """Hash a password with scrypt (preferred) or PBKDF2-HMAC-SHA256."""
+    use_scrypt = (scheme == SCRYPT_SCHEME) or (
+        scheme is None and HAS_SCRYPT and int(iterations) >= DEFAULT_ITERATIONS
+    )
     salt = salt if salt is not None else secrets.token_bytes(SALT_BYTES)
-    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations, KEY_BYTES)
-    return "%s$%d$%s$%s" % (HASH_SCHEME, iterations, b64e(salt), b64e(key))
+    with HASH_SEMAPHORE:
+        if use_scrypt and HAS_SCRYPT:
+            n, r, p = DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_R, DEFAULT_SCRYPT_P
+            key = hashlib.scrypt(
+                password.encode("utf-8"), salt=salt, n=n, r=r, p=p,
+                maxmem=64 * 1024 * 1024, dklen=KEY_BYTES,
+            )
+            return "%s$%d$%d$%d$%s$%s" % (SCRYPT_SCHEME, n, r, p, b64e(salt), b64e(key))
+        iters = max(MIN_ITERATIONS, int(iterations))
+        key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters, KEY_BYTES)
+        return "%s$%d$%s$%s" % (HASH_SCHEME, iters, b64e(salt), b64e(key))
 
 
 def verify_password(password, stored):
-    """Constant-time verify against a stored hash string. False on any malformed
-    input - never raises, so a corrupt account file cannot become an auth bypass."""
+    """Constant-time verify against a stored scrypt or PBKDF2 hash string."""
     try:
-        scheme, iters, salt_b64, key_b64 = str(stored).split("$", 3)
-        if scheme != HASH_SCHEME:
+        raw = str(stored or "")
+        parts = raw.split("$")
+        if not parts:
             return False
-        salt, expected = b64d(salt_b64), b64d(key_b64)
-        got = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, int(iters), len(expected))
+        if parts[0] == SCRYPT_SCHEME and len(parts) == 6 and HAS_SCRYPT:
+            n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+            if n < 1024 or n > 1048576 or r < 1 or r > 32 or p < 1 or p > 16:
+                return False
+            salt, expected = b64d(parts[4]), b64d(parts[5])
+            with HASH_SEMAPHORE:
+                got = hashlib.scrypt(
+                    password.encode("utf-8"), salt=salt, n=n, r=r, p=p,
+                    maxmem=128 * 1024 * 1024, dklen=len(expected),
+                )
+            return hmac.compare_digest(got, expected)
+        if parts[0] == HASH_SCHEME and len(parts) == 4:
+            iters = int(parts[1])
+            if iters < 1000 or iters > 10000000:
+                return False
+            salt, expected = b64d(parts[2]), b64d(parts[3])
+            with HASH_SEMAPHORE:
+                got = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters, len(expected))
+            return hmac.compare_digest(got, expected)
+        return False
     except Exception:
         return False
-    return hmac.compare_digest(got, expected)
 
 
-# A throwaway hash per iteration count, used to spend the SAME CPU time when the
-# username does not exist as when it does - otherwise login response time leaks
-# which usernames are registered.
+def needs_rehash(stored, target_iterations=DEFAULT_ITERATIONS):
+    """True when an account's stored hash should be transparently upgraded on login."""
+    raw = str(stored or "")
+    if not raw:
+        return False
+    parts = raw.split("$")
+    if parts[0] == SCRYPT_SCHEME:
+        return False
+    if parts[0] == HASH_SCHEME and len(parts) == 4:
+        if HAS_SCRYPT and int(target_iterations) >= DEFAULT_ITERATIONS:
+            return True
+        try:
+            return int(parts[1]) < int(target_iterations)
+        except ValueError:
+            return True
+    return False
+
+
 _dummy_lock = threading.Lock()
 _dummy_hashes = {}
 
 
 def _dummy_hash(iterations):
+    key = ("scrypt" if (HAS_SCRYPT and int(iterations) >= DEFAULT_ITERATIONS) else int(iterations))
     with _dummy_lock:
-        h = _dummy_hashes.get(iterations)
+        h = _dummy_hashes.get(key)
         if h is None:
             h = hash_password(secrets.token_urlsafe(24), iterations)
-            _dummy_hashes[iterations] = h
+            _dummy_hashes[key] = h
         return h
 
 
 def burn_password_time(iterations):
     """Spend a verification's worth of CPU on a hash that cannot match."""
     verify_password("x" * 24, _dummy_hash(iterations))
+
+
+# ---- at-rest secret encryption (stdlib authenticated SHA-256-CTR) ----------
+def _derive_enc_keys(master_key):
+    raw = str(master_key or "").encode("utf-8")
+    enc_k = hashlib.sha256(b"webdoc-totp-enc-v1:" + raw).digest()
+    mac_k = hashlib.sha256(b"webdoc-totp-mac-v1:" + raw).digest()
+    return enc_k, mac_k
+
+
+def _ctr_xor(enc_k, nonce, data):
+    out = bytearray(len(data))
+    blk_idx = 0
+    pos = 0
+    while pos < len(data):
+        ks = hashlib.sha256(enc_k + nonce + struct.pack(">I", blk_idx)).digest()
+        take = min(len(ks), len(data) - pos)
+        for i in range(take):
+            out[pos + i] = data[pos + i] ^ ks[i]
+        pos += take
+        blk_idx += 1
+    return bytes(out)
+
+
+def encrypt_secret(plaintext, master_key):
+    """Encrypt a TOTP secret when master_key is configured; else store prefixed raw."""
+    if not plaintext:
+        return ""
+    if not master_key:
+        return "raw:" + str(plaintext)
+    enc_k, mac_k = _derive_enc_keys(master_key)
+    nonce = secrets.token_bytes(16)
+    ct = _ctr_xor(enc_k, nonce, str(plaintext).encode("utf-8"))
+    tag = hmac.new(mac_k, b"v1:" + nonce + ct, hashlib.sha256).digest()
+    return "enc1$%s$%s$%s" % (b64e(nonce), b64e(ct), b64e(tag))
+
+
+def decrypt_secret(stored, master_key):
+    """Decrypt a stored TOTP secret. Returns '' on missing/invalid/wrong key."""
+    raw = str(stored or "")
+    if not raw:
+        return ""
+    if raw.startswith("raw:"):
+        return raw[4:]
+    if raw.startswith("enc1$"):
+        if not master_key:
+            return ""
+        try:
+            _, nonce_b64, ct_b64, tag_b64 = raw.split("$", 3)
+            nonce, ct, tag = b64d(nonce_b64), b64d(ct_b64), b64d(tag_b64)
+            enc_k, mac_k = _derive_enc_keys(master_key)
+            expected = hmac.new(mac_k, b"v1:" + nonce + ct, hashlib.sha256).digest()
+            if not hmac.compare_digest(tag, expected):
+                return ""
+            return _ctr_xor(enc_k, nonce, ct).decode("utf-8")
+        except Exception:
+            return ""
+    return raw  # backward-compatible bare base32
+
+
+# ---- RFC 6238 TOTP (zero external dependencies) ----------------------------
+TOTP_PERIOD = 30
+TOTP_DIGITS = 6
+_RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I ambiguity
+
+
+def totp_generate_secret():
+    """Generate a 160-bit Base32 secret (32 characters, no '=' padding)."""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def _b32_decode_secret(secret_b32):
+    clean = re.sub(r"[\s-]+", "", str(secret_b32 or "")).upper()
+    pad = (-len(clean)) % 8
+    return base64.b32decode(clean + ("=" * pad), casefold=True)
+
+
+def totp_code(secret_b32, for_time=None, period=TOTP_PERIOD, digits=TOTP_DIGITS):
+    """Compute the RFC 6238 TOTP code for `for_time` (defaults to now)."""
+    key = _b32_decode_secret(secret_b32)
+    step = int((time.time() if for_time is None else for_time) // period)
+    msg = struct.pack(">Q", step)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    binary = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(binary % (10 ** digits)).zfill(digits)
+
+
+def totp_verify(secret_b32, code, last_step=None, skew=1, for_time=None, period=TOTP_PERIOD):
+    """Verify a 6-digit TOTP code with +/-`skew` steps and replay protection.
+
+    -> (True, matched_step) or (False, None).
+    """
+    clean = re.sub(r"[\s-]+", "", str(code or ""))
+    if not re.fullmatch(r"[0-9]{6}", clean):
+        return False, None
+    now = time.time() if for_time is None else float(for_time)
+    base_step = int(now // period)
+    try:
+        key = _b32_decode_secret(secret_b32)
+    except Exception:
+        return False, None
+    for delta in range(-skew, skew + 1):
+        step = base_step + delta
+        if step < 0:
+            continue
+        if last_step is not None and step <= int(last_step):
+            continue  # replay protection: never accept same or older 30s window
+        msg = struct.pack(">Q", step)
+        digest = hmac.new(key, msg, hashlib.sha1).digest()
+        offset = digest[-1] & 0x0F
+        binary = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+        expected = str(binary % (10 ** TOTP_DIGITS)).zfill(TOTP_DIGITS)
+        if hmac.compare_digest(clean, expected):
+            return True, step
+    return False, None
+
+
+def totp_uri(secret_b32, account_label, issuer="WebDocs"):
+    iss = str(issuer or "WebDocs").strip()[:48] or "WebDocs"
+    acct = str(account_label or "user").strip()[:96]
+    label = urllib.parse.quote("%s:%s" % (iss, acct), safe=":@")
+    params = urllib.parse.urlencode({
+        "secret": secret_b32,
+        "issuer": iss,
+        "algorithm": "SHA1",
+        "digits": str(TOTP_DIGITS),
+        "period": str(TOTP_PERIOD),
+    }, quote_via=urllib.parse.quote)
+    return "otpauth://totp/%s?%s" % (label, params)
+
+
+def generate_recovery_codes(count=8):
+    """Generate `count` single-use recovery codes (format XXXXX-XXXXX)."""
+    codes = []
+    for _ in range(count):
+        part1 = "".join(secrets.choice(_RECOVERY_ALPHABET) for _ in range(5))
+        part2 = "".join(secrets.choice(_RECOVERY_ALPHABET) for _ in range(5))
+        codes.append("%s-%s" % (part1, part2))
+    return codes
+
+
+def hash_recovery_code(code, username):
+    norm = re.sub(r"[\s-]+", "", str(code or "")).upper()
+    return hashlib.sha256(("wd-recovery-v1:%s:%s" % (normalize_username(username), norm)).encode("utf-8")).hexdigest()
 
 
 # ---- validation ------------------------------------------------------------
@@ -162,27 +366,36 @@ def clean_display_name(name, fallback):
 
 # ---- users -----------------------------------------------------------------
 class UserStore:
-    """The account file: a small JSON document, rewritten atomically under a lock.
+    """The account file: a small JSON document, rewritten atomically under a lock."""
 
-    Deliberately a flat file rather than a table in the SQLite index: that index
-    is a DISPOSABLE CACHE that gets dropped and rebuilt on any schema change, and
-    accounts must never be collateral damage of a rebuild.
-    """
-
-    def __init__(self, path, iterations=DEFAULT_ITERATIONS):
+    def __init__(self, path, iterations=DEFAULT_ITERATIONS, secret_key=""):
         self.path = os.path.abspath(path)
         self.iterations = max(MIN_ITERATIONS, int(iterations))
+        self.secret_key = str(secret_key or "")
         self._lock = threading.RLock()
         self._users = {}          # username_lc -> record
-        # Owner-only directory too: the file is 0600, but a traversable parent
-        # still lets a local user stat and watch for the temp file.
+        self._last_touch_mono = {}
+        self._stat_sig = None
         try:
             os.makedirs(os.path.dirname(self.path) or ".", mode=0o700, exist_ok=True)
         except OSError:
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         self._load()
 
-    # -- persistence --
+    def _file_sig(self):
+        try:
+            st = os.stat(self.path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _maybe_reload(self):
+        """Reload users.json if updated externally (e.g., bootstrap_admin.py or reset-totp)."""
+        with self._lock:
+            sig = self._file_sig()
+            if sig != self._stat_sig:
+                self._load()
+
     def _load(self):
         with self._lock:
             try:
@@ -190,11 +403,9 @@ class UserStore:
                     data = json.load(fh)
             except FileNotFoundError:
                 self._users = {}
+                self._stat_sig = None
                 return
             except (OSError, ValueError) as e:
-                # Refuse to run on an unreadable account file rather than starting
-                # with zero users (which would re-open registration bootstrap and
-                # hand the next visitor an admin account).
                 raise RuntimeError("could not read the account file %s: %s" % (self.path, e))
             users = {}
             for rec in (data.get("users") or []):
@@ -204,7 +415,12 @@ class UserStore:
                 users[lc] = {
                     "username": str(rec.get("username") or lc),
                     "displayName": clean_display_name(rec.get("displayName"), str(rec.get("username") or lc)),
+                    "email": webdoc_mail.normalize_email(rec.get("email") or ""),
                     "passwordHash": str(rec.get("passwordHash") or ""),
+                    "totpSecret": str(rec.get("totpSecret") or ""),
+                    "totpEnabled": bool(rec.get("totpEnabled")),
+                    "totpLastStep": rec.get("totpLastStep"),
+                    "recoveryHashes": list(rec.get("recoveryHashes") or []),
                     "groups": list(normalize_groups(rec.get("groups"))),
                     "admin": bool(rec.get("admin")),
                     "disabled": bool(rec.get("disabled")),
@@ -212,62 +428,83 @@ class UserStore:
                     "lastLogin": rec.get("lastLogin") or "",
                 }
             self._users = users
+            self._stat_sig = self._file_sig()
 
     def _save(self):
         with self._lock:
-            payload = {"version": 1, "users": [self._users[k] for k in sorted(self._users)]}
+            payload = {"version": 2, "users": [self._users[k] for k in sorted(self._users)]}
             tmp = self.path + ".tmp"
-            # Create the temp file owner-only BEFORE a byte of it exists. Writing
-            # it at the process umask and chmod-ing afterwards left the hashes
-            # world-readable for the whole write - and touch_login rewrites this
-            # file on every single login, so that window reopened constantly.
             try:
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 handle = os.fdopen(fd, "w", encoding="utf-8")
             except OSError:
-                handle = open(tmp, "w", encoding="utf-8")   # exotic filesystem: still write
+                handle = open(tmp, "w", encoding="utf-8")
             with handle as fh:
                 json.dump(payload, fh, indent=2)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)
+            self._stat_sig = self._file_sig()
 
     # -- reads --
     def count(self):
         with self._lock:
+            self._maybe_reload()
             return len(self._users)
 
     def get(self, username):
         with self._lock:
+            self._maybe_reload()
             rec = self._users.get(normalize_username(username))
             return dict(rec) if rec else None
 
+    def get_by_email(self, email):
+        norm = webdoc_mail.normalize_email(email)
+        if not norm:
+            return None
+        with self._lock:
+            self._maybe_reload()
+            for rec in self._users.values():
+                if rec.get("email") and rec["email"] == norm:
+                    return dict(rec)
+        return None
+
     def list_users(self):
         with self._lock:
+            self._maybe_reload()
             return [public_user(dict(self._users[k])) for k in sorted(self._users)]
 
     # -- writes --
-    def create(self, username, password, display_name=None, groups=(), admin=False,
-               disabled=False, first_only_admin=False):
+    def create(self, username, password=None, display_name=None, groups=(), admin=False,
+               disabled=False, first_only_admin=False, email=None):
         """-> (record, None) or (None, message).
 
-        `first_only_admin` is an ignored compatibility argument. Administrative
-        grants must be explicit (the offline bootstrap or an existing admin).
+        `password` may be None/"" for passwordless (email_otp) accounts.
         """
         ok, msg = validate_username(username)
         if not ok:
             return None, msg
+        email_clean = webdoc_mail.normalize_email(email or "")
+        if email_clean:
+            eok, emsg = webdoc_mail.validate_email(email_clean)
+            if not eok:
+                return None, emsg
         lc = normalize_username(username)
-        # Hash outside the lock: PBKDF2 is deliberately slow, and holding the
-        # store lock across it stalls every other request that touches an account.
-        password_hash = hash_password(password, self.iterations)
+        password_hash = hash_password(password, self.iterations) if password else ""
         with self._lock:
             if lc in self._users:
                 return None, "That username is already taken."
+            if email_clean and any(u.get("email") == email_clean for u in self._users.values()):
+                return None, "That email address is already registered."
             rec = {
                 "username": str(username).strip(),
                 "displayName": clean_display_name(display_name, str(username).strip()),
+                "email": email_clean,
                 "passwordHash": password_hash,
+                "totpSecret": "",
+                "totpEnabled": False,
+                "totpLastStep": None,
+                "recoveryHashes": [],
                 "groups": list(normalize_groups(groups)),
                 "admin": bool(admin),
                 "disabled": bool(disabled),
@@ -279,31 +516,34 @@ class UserStore:
             return dict(rec), None
 
     def verify(self, username, password):
-        """-> (record, None) or (None, reason). Spends the same CPU on an unknown
-        username as on a known one so response time reveals nothing."""
+        """-> (record, None) or (None, reason). Constant-time + transparent rehash."""
         lc = normalize_username(username)
         with self._lock:
             rec = self._users.get(lc)
             stored = rec["passwordHash"] if rec else None
-        if not rec or not stored:
+        if not rec or not stored or not password:
             burn_password_time(self._typical_iterations())
             return None, "invalid"
         if not verify_password(password, stored):
             return None, "invalid"
         if rec.get("disabled"):
             return None, "disabled"
-        return dict(rec), None
+        # Transparently upgrade legacy hashes after successful verification.
+        if needs_rehash(stored, self.iterations):
+            try:
+                self.set_password(rec["username"], password)
+            except Exception:
+                pass
+        return self.get(rec["username"]), None
 
     def _typical_iterations(self):
-        """The iteration count a REAL stored hash uses, so the unknown-username
-        path costs the same as the known one. Raising pbkdf2Iterations does not
-        re-hash existing accounts, so burning at the configured cost after such a
-        change would make an unknown username measurably slower - a username
-        oracle created by tightening a security setting."""
         with self._lock:
             for rec in self._users.values():
+                ph = str(rec.get("passwordHash", ""))
+                if ph.startswith(SCRYPT_SCHEME + "$"):
+                    return DEFAULT_ITERATIONS
                 try:
-                    return int(str(rec.get("passwordHash", "")).split("$")[1])
+                    return int(ph.split("$")[1])
                 except (IndexError, ValueError):
                     continue
         return self.iterations
@@ -319,8 +559,25 @@ class UserStore:
             return dict(rec)
 
     def set_password(self, username, password):
-        digest = hash_password(password, self.iterations)   # slow: do it outside the lock
+        digest = hash_password(password, self.iterations) if password else ""
         return self._mutate(username, lambda r: r.update(passwordHash=digest))
+
+    def set_email(self, username, email):
+        clean = webdoc_mail.normalize_email(email or "")
+        if clean:
+            ok, msg = webdoc_mail.validate_email(clean)
+            if not ok:
+                return None, msg
+        lc = normalize_username(username)
+        with self._lock:
+            rec = self._users.get(lc)
+            if not rec:
+                return None, "No such account."
+            if clean and any(k != lc and u.get("email") == clean for k, u in self._users.items()):
+                return None, "That email address is already registered."
+            rec["email"] = clean
+            self._save()
+            return dict(rec), None
 
     def set_groups(self, username, groups):
         return self._mutate(username, lambda r: r.update(groups=list(normalize_groups(groups))))
@@ -335,9 +592,57 @@ class UserStore:
         return self._mutate(username, lambda r: r.update(
             displayName=clean_display_name(name, r.get("username"))))
 
-    def touch_login(self, username):
+    def enable_totp(self, username, secret_b32, recovery_codes, last_step=None):
+        enc = encrypt_secret(secret_b32, self.secret_key)
+        hashes = [hash_recovery_code(c, username) for c in recovery_codes]
         return self._mutate(username, lambda r: r.update(
-            lastLogin=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+            totpSecret=enc, totpEnabled=True, totpLastStep=last_step, recoveryHashes=hashes
+        ))
+
+    def disable_totp(self, username):
+        return self._mutate(username, lambda r: r.update(
+            totpSecret="", totpEnabled=False, totpLastStep=None, recoveryHashes=[]
+        ))
+
+    def verify_totp_or_recovery(self, username, code):
+        """Verify either a 6-digit TOTP code (with replay tracking) or a single-use recovery code."""
+        lc = normalize_username(username)
+        with self._lock:
+            rec = self._users.get(lc)
+            if not rec or not rec.get("totpEnabled"):
+                return False, "not_enabled"
+            secret_b32 = decrypt_secret(rec.get("totpSecret"), self.secret_key)
+            last_step = rec.get("totpLastStep")
+            ok, matched_step = totp_verify(secret_b32, code, last_step=last_step)
+            if ok:
+                rec["totpLastStep"] = matched_step
+                self._save()
+                return True, "totp"
+            # Check single-use recovery codes.
+            candidate_hash = hash_recovery_code(code, rec["username"])
+            hashes = list(rec.get("recoveryHashes") or [])
+            for idx, stored_h in enumerate(hashes):
+                if hmac.compare_digest(candidate_hash, str(stored_h)):
+                    hashes.pop(idx)
+                    rec["recoveryHashes"] = hashes
+                    self._save()
+                    return True, "recovery"
+            return False, "invalid"
+
+    def touch_login(self, username, min_interval=900):
+        """Record lastLogin, throttled to avoid rewriting users.json on every burst login."""
+        lc = normalize_username(username)
+        now_mono = time.monotonic()
+        with self._lock:
+            rec = self._users.get(lc)
+            if not rec:
+                return None
+            rec["lastLogin"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            last = self._last_touch_mono.get(lc, -99999.0)
+            if now_mono - last >= min_interval or not rec.get("lastLogin"):
+                self._last_touch_mono[lc] = now_mono
+                self._save()
+            return dict(rec)
 
     def delete(self, username):
         lc = normalize_username(username)
@@ -349,10 +654,6 @@ class UserStore:
             return True
 
     def admin_count(self, admin_groups=()):
-        """Live administrators, by the SAME definition make_principal uses: the
-        per-account flag OR membership of a configured admin group. Counting only
-        the flag let the last-administrator guard fire (or fail to fire) on a
-        different set of people from the one that actually holds the rights."""
         groups = frozenset(normalize_groups(admin_groups))
         with self._lock:
             return sum(1 for r in self._users.values()
@@ -361,10 +662,14 @@ class UserStore:
 
 
 def public_user(rec):
-    """The subset of an account safe to send to a browser (never the hash)."""
+    """The subset of an account safe to send to a browser (never hashes/secrets)."""
     return {
         "username": rec.get("username"),
         "displayName": rec.get("displayName"),
+        "email": rec.get("email") or "",
+        "hasPassword": bool(rec.get("passwordHash")),
+        "totpEnabled": bool(rec.get("totpEnabled")),
+        "recoveryCodesLeft": len(rec.get("recoveryHashes") or []),
         "groups": list(rec.get("groups") or []),
         "admin": bool(rec.get("admin")),
         "disabled": bool(rec.get("disabled")),
@@ -373,15 +678,151 @@ def public_user(rec):
     }
 
 
+# ---- passwordless Email OTP store ------------------------------------------
+class OtpStore:
+    """In-memory 8-digit one-time email login codes (salted SHA-256 keyed)."""
+
+    def __init__(self, ttl_seconds=600, max_attempts=5, cooldown_seconds=60, digits=8, max_entries=4096):
+        self.ttl = max(60, int(ttl_seconds))
+        self.max_attempts = max(1, int(max_attempts))
+        self.cooldown = max(5, int(cooldown_seconds))
+        self.digits = max(6, min(10, int(digits)))
+        self.max_entries = int(max_entries)
+        self._pepper = secrets.token_bytes(32)
+        self._lock = threading.RLock()
+        self._codes = {}  # email_lc -> {hash, expires, created, attempts_left}
+
+    def _hash(self, email_lc, code):
+        return hmac.new(self._pepper, ("%s:%s" % (email_lc, code)).encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def _prune_locked(self, now):
+        expired = [k for k, v in self._codes.items() if v["expires"] <= now]
+        for k in expired:
+            del self._codes[k]
+        if len(self._codes) >= self.max_entries:
+            oldest = sorted(self._codes.items(), key=lambda kv: kv[1]["created"])
+            for k, _ in oldest[:max(1, len(oldest) // 4)]:
+                del self._codes[k]
+
+    def issue(self, email):
+        """Create a fresh code for `email`. -> (code, 0) or (None, cooldown_remaining)."""
+        email_lc = webdoc_mail.normalize_email(email)
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            existing = self._codes.get(email_lc)
+            if existing and (now - existing["created"]) < self.cooldown:
+                wait = max(1, int(self.cooldown - (now - existing["created"])))
+                return None, wait
+            code = str(secrets.randbelow(10 ** self.digits)).zfill(self.digits)
+            self._codes[email_lc] = {
+                "hash": self._hash(email_lc, code),
+                "created": now,
+                "expires": now + self.ttl,
+                "attempts_left": self.max_attempts,
+            }
+            return code, 0
+
+    def verify(self, email, code):
+        """Single-use constant-time verification. Invalidates on success or after max_attempts."""
+        email_lc = webdoc_mail.normalize_email(email)
+        clean = re.sub(r"[\s-]+", "", str(code or ""))
+        if not re.fullmatch(r"[0-9]{6,10}", clean):
+            return False
+        now = time.time()
+        with self._lock:
+            rec = self._codes.get(email_lc)
+            if not rec:
+                return False
+            if rec["expires"] <= now:
+                del self._codes[email_lc]
+                return False
+            got = self._hash(email_lc, clean)
+            if hmac.compare_digest(got, rec["hash"]):
+                del self._codes[email_lc]  # single-use
+                return True
+            rec["attempts_left"] -= 1
+            if rec["attempts_left"] <= 0:
+                del self._codes[email_lc]
+            return False
+
+    def clear(self, email):
+        with self._lock:
+            self._codes.pop(webdoc_mail.normalize_email(email), None)
+
+
+# ---- 2FA login challenge store ---------------------------------------------
+class ChallengeStore:
+    """Short-lived in-memory login challenge between Factor 1 and TOTP Factor 2."""
+
+    def __init__(self, ttl_seconds=300, max_attempts=5, max_entries=4096):
+        self.ttl = max(60, int(ttl_seconds))
+        self.max_attempts = max(1, int(max_attempts))
+        self.max_entries = int(max_entries)
+        self._lock = threading.RLock()
+        self._by_digest = {}
+
+    @staticmethod
+    def _digest(token):
+        return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+
+    def create(self, username, kind="verify", pending_secret=None):
+        """kind: 'verify' (user has TOTP enabled) or 'enroll' (mandatory first-time TOTP setup)."""
+        token = secrets.token_urlsafe(32)
+        now = time.time()
+        with self._lock:
+            expired = [k for k, v in self._by_digest.items() if v["expires"] <= now]
+            for k in expired:
+                del self._by_digest[k]
+            if len(self._by_digest) >= self.max_entries:
+                oldest = sorted(self._by_digest.items(), key=lambda kv: kv[1]["expires"])
+                for k, _ in oldest[:max(1, len(oldest) // 4)]:
+                    del self._by_digest[k]
+            self._by_digest[self._digest(token)] = {
+                "username": username,
+                "kind": kind,
+                "pending_secret": pending_secret,
+                "expires": now + self.ttl,
+                "attempts_left": self.max_attempts,
+            }
+        return token
+
+    def get(self, token):
+        if not token:
+            return None
+        now = time.time()
+        d = self._digest(token)
+        with self._lock:
+            rec = self._by_digest.get(d)
+            if not rec:
+                return None
+            if rec["expires"] <= now:
+                del self._by_digest[d]
+                return None
+            return dict(rec)
+
+    def consume_failure(self, token):
+        d = self._digest(token)
+        with self._lock:
+            rec = self._by_digest.get(d)
+            if not rec:
+                return 0
+            rec["attempts_left"] -= 1
+            left = rec["attempts_left"]
+            if left <= 0:
+                del self._by_digest[d]
+            return max(0, left)
+
+    def destroy(self, token):
+        with self._lock:
+            self._by_digest.pop(self._digest(token), None)
+
+
 # ---- sessions --------------------------------------------------------------
 class SessionStore:
-    """In-memory sessions keyed by SHA-256 of the token.
+    """In-memory sessions keyed by SHA-256 of the token."""
 
-    Storing the digest (not the token) means a heap dump, a crash log or an
-    accidental repr of this structure yields nothing an attacker can replay.
-    """
-
-    def __init__(self, idle_seconds=8 * 3600, absolute_seconds=30 * 24 * 3600, max_sessions=20000):
+    def __init__(self, idle_seconds=3600, absolute_seconds=7 * 24 * 3600, max_sessions=20000):
         self.idle = int(idle_seconds)
         self.absolute = int(absolute_seconds)
         self.max_sessions = int(max_sessions)
@@ -406,12 +847,6 @@ class SessionStore:
         return token, csrf
 
     def get(self, token, touch=True):
-        """-> a copy of the live session, or None.
-
-        `touch=False` reads WITHOUT refreshing the idle clock. The app polls the
-        index status every few seconds; counting that as activity made
-        sessionIdleMinutes unreachable - the session never went idle while a tab
-        was merely open."""
         if not token:
             return None
         now = time.time()
@@ -432,8 +867,6 @@ class SessionStore:
             self._by_digest.pop(self._digest(token), None)
 
     def destroy_user(self, username):
-        """Drop every session of one account - used when groups, password or the
-        disabled flag change, so a privilege edit takes effect immediately."""
         lc = normalize_username(username)
         with self._lock:
             for d in [k for k, v in self._by_digest.items() if v["user_lc"] == lc]:
@@ -452,7 +885,6 @@ class SessionStore:
                   if now - v["seen"] > self.idle or now - v["created"] > self.absolute]:
             del self._by_digest[d]
         if force and len(self._by_digest) >= self.max_sessions:
-            # Still full of live sessions: evict the least recently seen.
             oldest = sorted(self._by_digest.items(), key=lambda kv: kv[1]["seen"])
             for d, _ in oldest[: max(1, len(oldest) // 10)]:
                 del self._by_digest[d]
@@ -464,9 +896,7 @@ class SessionStore:
 
 # ---- rate limiting ---------------------------------------------------------
 class RateLimiter:
-    """Sliding-window failure counter with a lockout, keyed by an arbitrary
-    string (an IP, a username). Bounded: the key table is pruned so an attacker
-    rotating usernames cannot grow it without limit."""
+    """Sliding-window limiter with atomic reservation (no TOCTOU race across slow hashes)."""
 
     def __init__(self, max_failures=8, window_seconds=300, lock_seconds=300, max_keys=8192):
         self.max_failures = int(max_failures)
@@ -475,17 +905,24 @@ class RateLimiter:
         self.max_keys = int(max_keys)
         self._lock = threading.RLock()
         self._hits = {}       # key -> [timestamps within the counting window]
-        self._locked = {}     # key -> the moment the lockout ends
+        self._locked = {}     # key -> lockout deadline
+        self._inflight = {}   # key -> count of active uncompleted attempts
 
     def retry_after(self, key):
-        """0 when the key may proceed, else the seconds it must wait.
+        now = time.time()
+        with self._lock:
+            until = self._locked.get(key)
+            if until is not None:
+                if now < until:
+                    return max(1, int(until - now))
+                del self._locked[key]
+                self._hits.pop(key, None)
+            return 0
 
-        The lockout is a DEADLINE stamped when the threshold is crossed, not a
-        value derived from the failure timestamps. Deriving it made the two
-        settings interfere: a `lockoutSeconds` longer than the counting window
-        expired early (the failures were pruned out from under it), and one
-        shorter than the window over-locked. Both are surprising, and both make
-        the number in the 429 body a lie.
+    def reserve(self, key):
+        """Atomically check lockout + in-flight burst ceiling BEFORE slow verification.
+
+        -> 0 when reserved (caller MUST call release(key, failed=...)), else retry_after seconds.
         """
         now = time.time()
         with self._lock:
@@ -493,8 +930,51 @@ class RateLimiter:
             if until is not None:
                 if now < until:
                     return max(1, int(until - now))
-                del self._locked[key]        # served the sentence; start clean
+                del self._locked[key]
                 self._hits.pop(key, None)
+            hits = [t for t in self._hits.get(key, []) if now - t < self.window]
+            if hits:
+                self._hits[key] = hits
+            elif key in self._hits:
+                del self._hits[key]
+            active = self._inflight.get(key, 0)
+            if len(hits) + active >= self.max_failures:
+                return max(1, min(self.lock_seconds, 15))
+            self._inflight[key] = active + 1
+            return 0
+
+    def release(self, key, failed=False):
+        """Release an in-flight slot and optionally record a failure."""
+        with self._lock:
+            cur = self._inflight.get(key, 0)
+            if cur <= 1:
+                self._inflight.pop(key, None)
+            else:
+                self._inflight[key] = cur - 1
+            if failed:
+                self.fail(key)
+
+    def hit_or_limit(self, key):
+        """Atomically consume one quota unit (for general API / OTP send throttling).
+
+        -> 0 when allowed, else retry_after seconds.
+        """
+        now = time.time()
+        with self._lock:
+            until = self._locked.get(key)
+            if until is not None:
+                if now < until:
+                    return max(1, int(until - now))
+                del self._locked[key]
+                self._hits.pop(key, None)
+            if len(self._hits) > self.max_keys:
+                self._prune_locked(now)
+            hits = [t for t in self._hits.get(key, []) if now - t < self.window]
+            if len(hits) >= self.max_failures:
+                self._locked[key] = now + self.lock_seconds
+                return max(1, int(self.lock_seconds))
+            hits.append(now)
+            self._hits[key] = hits
             return 0
 
     def fail(self, key):
@@ -515,12 +995,12 @@ class RateLimiter:
 
     def _prune_locked(self, now):
         for k in [k for k, v in self._hits.items() if not v or now - v[-1] > self.window]:
-            if self._locked.get(k, 0) <= now:    # never drop a live lockout
+            if self._locked.get(k, 0) <= now:
                 del self._hits[k]
                 self._locked.pop(k, None)
         for k in [k for k, until in self._locked.items() if until <= now]:
             del self._locked[k]
-        if len(self._hits) > self.max_keys:      # still oversized: drop the stalest half
+        if len(self._hits) > self.max_keys:
             stale = sorted(self._hits.items(), key=lambda kv: kv[1][-1])
             for k, _ in stale[: len(stale) // 2]:
                 if self._locked.get(k, 0) <= now:
@@ -529,20 +1009,23 @@ class RateLimiter:
 
 # ---- principal + config ----------------------------------------------------
 class Principal:
-    """Who a request is: an authenticated account, or the anonymous visitor.
+    """Who a request is: an authenticated account, or the anonymous visitor."""
 
-    `groups` is always a frozenset of CASEFOLDED names, so every membership test
-    in webdoc_access.py is a plain set intersection with no casing surprises.
-    """
+    __slots__ = ("username", "display_name", "groups", "admin", "authenticated",
+                 "email", "totp_enabled", "auth_method", "token")
 
-    __slots__ = ("username", "display_name", "groups", "admin", "authenticated")
-
-    def __init__(self, username=None, display_name=None, groups=(), admin=False, authenticated=False):
+    def __init__(self, username=None, display_name=None, groups=(), admin=False,
+                 authenticated=False, email="", totp_enabled=False,
+                 auth_method="anonymous", token=None):
         self.username = username
         self.display_name = display_name or username or "Guest"
         self.groups = frozenset(normalize_groups(groups))
         self.admin = bool(admin)
         self.authenticated = bool(authenticated)
+        self.email = str(email or "")
+        self.totp_enabled = bool(totp_enabled)
+        self.auth_method = str(auth_method or ("session" if authenticated else "anonymous"))
+        self.token = token  # webdoc_tokens.TokenContext when authenticated via Bearer token
 
     def in_any(self, groups):
         if self.admin:
@@ -552,6 +1035,7 @@ class Principal:
     def to_json(self):
         return {
             "username": self.username, "displayName": self.display_name,
+            "email": self.email, "totpEnabled": self.totp_enabled,
             "groups": sorted(self.groups), "admin": self.admin,
             "authenticated": self.authenticated,
         }
@@ -561,32 +1045,37 @@ ANONYMOUS = Principal()
 
 
 class AuthConfig:
-    """The parsed `auth` block of config.json.
+    """The parsed `auth` block of config.json."""
 
-    Every field has a default that preserves the pre-accounts behaviour, and the
-    whole feature is off unless `enabled` is explicitly true.
-    """
-
-    def __init__(self, raw, here):
+    def __init__(self, raw, here, served_over_https=False):
         raw = raw if isinstance(raw, dict) else {}
         self.enabled = bool(raw.get("enabled", False))
         self.allow_registration = bool(raw.get("allowRegistration", False))
         self.require_approval = bool(raw.get("requireApproval", False))
         self.first_user_is_admin = False  # HTTP registration never bootstraps an administrator
-        # Unrestricted documents readable without signing in.
         self.public_read = bool(raw.get("publicRead", False))
 
+        login_mode = str(raw.get("loginMode") or "password").strip().lower()
+        if login_mode not in ("password", "email_otp", "both"):
+            raise ValueError("auth.loginMode must be password, email_otp, or both")
+        self.login_mode = login_mode
+
+        totp_policy = str(raw.get("totp") or "optional").strip().lower()
+        if totp_policy not in ("off", "optional", "admins", "required"):
+            raise ValueError("auth.totp must be off, optional, admins, or required")
+        self.totp_policy = totp_policy
+        self.totp_issuer = str(raw.get("totpIssuer") or "WebDocs").strip()[:48] or "WebDocs"
+        self.otp_ttl_seconds = _clamp_int(raw.get("otpTtlSeconds", 600), 60, 1800)
+        self.otp_cooldown_seconds = _clamp_int(raw.get("otpCooldownSeconds", 60), 5, 600)
+        self.otp_digits = _clamp_int(raw.get("otpDigits", 8), 6, 10)
+        self.smtp = webdoc_mail.SmtpConfig(raw.get("smtp"), here)
+
+        self.auth_key_env = str(raw.get("authKeyEnv") or "WEBDOC_AUTH_KEY").strip()
         self.admin_groups = normalize_groups(raw.get("adminGroups") or ["admins"])
         self.default_groups = normalize_groups(raw.get("defaultGroups") or [])
         self.anonymous_groups = normalize_groups(raw.get("anonymousGroups") or [])
-        # Who may modify a document that carries no explicit write ACL.
-        # None (the default) = any signed-in account, matching the old behaviour
-        # once you are past the sign-in wall.
         wg = raw.get("writeGroups", None)
         self.write_groups = normalize_groups(wg) if isinstance(wg, list) else None
-        # Who may CHANGE an access block (doc-level or section-level). Defaults to
-        # the admin groups: without this, anyone who can edit a page could widen
-        # its own permissions, which would make the whole ACL model advisory.
         ag = raw.get("aclGroups", None)
         self.acl_groups = normalize_groups(ag) if isinstance(ag, list) else None
 
@@ -612,18 +1101,13 @@ class AuthConfig:
         for key in list(self.admin_groups) + list(self.default_groups) + list(self.anonymous_groups):
             self.groups.setdefault(key, {"name": key, "label": key, "description": "", "color": None})
 
-        self.session_idle_minutes = _clamp_int(raw.get("sessionIdleMinutes", 480), 5, 60 * 24 * 30)
-        self.session_max_hours = _clamp_int(raw.get("sessionMaxHours", 720), 1, 24 * 365)
+        self.session_idle_minutes = _clamp_int(raw.get("sessionIdleMinutes", 60), 5, 60 * 24 * 30)
+        self.session_max_hours = _clamp_int(raw.get("sessionMaxHours", 168), 1, 24 * 365)
         self.password_min_length = _clamp_int(raw.get("passwordMinLength", 10), 8, 128)
         self.pbkdf2_iterations = _clamp_int(raw.get("pbkdf2Iterations", DEFAULT_ITERATIONS), MIN_ITERATIONS, 5000000)
-        self.cookie_secure = bool(raw.get("cookieSecure", False))
+        self.cookie_secure = bool(raw.get("cookieSecure", False)) or bool(served_over_https)
         self.max_login_failures = _clamp_int(raw.get("maxLoginFailures", 8), 3, 1000)
         self.lockout_seconds = _clamp_int(raw.get("lockoutSeconds", 300), 5, 86400)
-        # Peers whose X-Forwarded-For may be believed. Empty by default: trusting
-        # that header from anyone lets a caller mint a fresh identity per attempt
-        # and walk straight past the rate limiter. Set it to your reverse proxy's
-        # address, or leave it empty and accept that everything behind a proxy
-        # shares one bucket.
         tp = raw.get("trustedProxies")
         self.trusted_proxies = frozenset(str(p).strip() for p in tp if str(p).strip()) \
             if isinstance(tp, list) else frozenset()
@@ -633,6 +1117,24 @@ class AuthConfig:
         users_file = raw.get("usersFile") or os.path.join(".webdoc-auth", "users.json")
         self.users_file = os.path.abspath(os.path.join(here, users_file))
         self.auth_dir = os.path.dirname(self.users_file)
+        tokens_file = raw.get("tokensFile") or os.path.join(self.auth_dir, "tokens.json")
+        self.tokens_file = os.path.abspath(os.path.join(here, tokens_file))
+        audit_file = raw.get("auditFile") or os.path.join(self.auth_dir, "audit.jsonl")
+        self.audit_file = os.path.abspath(os.path.join(here, audit_file))
+        self.audit_enabled = bool(raw.get("auditLog", True))
+        self.max_token_days = _clamp_int(raw.get("maxTokenDays", 90), 1, 365)
+
+    def secret_key(self):
+        return os.environ.get(self.auth_key_env, "") if self.auth_key_env else ""
+
+    def totp_required_for(self, user_record):
+        if self.totp_policy == "off":
+            return False
+        if self.totp_policy == "required":
+            return True
+        if self.totp_policy == "admins":
+            return bool(user_record.get("admin")) or self.is_admin_groups(user_record.get("groups") or ())
+        return False
 
     def group_label(self, name):
         g = self.groups.get(normalize_group(name))
@@ -647,18 +1149,20 @@ class AuthConfig:
     def acl_editor_groups(self):
         return self.acl_groups if self.acl_groups is not None else self.admin_groups
 
-    def to_json(self):
-        """What /site.json publishes: enough for the UI to render sign-in and the
-        group legend, and nothing about any individual account."""
-        return {
+    def to_json(self, include_groups=True):
+        """What /site.json & /api/auth/me publish. Redacts internal groups when private+unauth."""
+        out = {
             "enabled": self.enabled,
             "allowRegistration": self.enabled and self.allow_registration,
             "requireApproval": self.require_approval,
             "publicRead": self.public_read,
+            "loginMode": self.login_mode,
+            "totp": self.totp_policy,
             "passwordMinLength": self.password_min_length,
-            "groups": [self.groups[k] for k in sorted(self.groups)],
-            "adminGroups": list(self.admin_groups),
+            "groups": [self.groups[k] for k in sorted(self.groups)] if include_groups else [],
+            "adminGroups": list(self.admin_groups) if include_groups else [],
         }
+        return out
 
 
 def _clamp_int(value, low, high):
@@ -673,21 +1177,21 @@ _COLOR_RE = re.compile(r'^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$')
 
 
 def _clean_color(value):
-    """Only a literal hex colour is accepted - this string is handed to the
-    browser and used in CSS, so nothing else may pass through."""
     v = str(value or "").strip()
     return v if _COLOR_RE.match(v) else None
 
 
-def make_principal(cfg, user_record):
-    """Build a Principal from an account record, folding config admin-groups and
-    the per-account admin flag into one `admin` decision."""
+def make_principal(cfg, user_record, auth_method="session", token=None):
     groups = normalize_groups(user_record.get("groups"))
     admin = bool(user_record.get("admin")) or cfg.is_admin_groups(groups)
     return Principal(
         username=user_record.get("username"),
         display_name=user_record.get("displayName"),
         groups=groups, admin=admin, authenticated=True,
+        email=user_record.get("email") or "",
+        totp_enabled=bool(user_record.get("totpEnabled")),
+        auth_method=auth_method,
+        token=token,
     )
 
 
@@ -697,13 +1201,19 @@ def anonymous_principal(cfg):
 
 # ---- cookies ---------------------------------------------------------------
 def parse_cookies(header):
-    """Minimal Cookie: header parser (http.cookies raises on some real-world input)."""
+    """First-wins Cookie: header parser (prevents sibling-subdomain cookie shadowing)."""
     out = {}
-    for part in str(header or "").split(";"):
+    if isinstance(header, (list, tuple)):
+        raw = "; ".join(str(h) for h in header if h)
+    else:
+        raw = str(header or "")
+    for part in raw.split(";"):
         name, sep, value = part.partition("=")
         if not sep:
             continue
-        out[name.strip()] = value.strip().strip('"')
+        k = name.strip()
+        if k and k not in out:
+            out[k] = value.strip().strip('"')
     return out
 
 

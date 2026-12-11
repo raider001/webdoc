@@ -15,6 +15,10 @@ _lock = threading.Lock()
 _process = None
 _pipe = None
 
+
+class ParserBusyError(Exception):
+    """Raised when the isolated parser worker is busy rather than content being malformed."""
+
 def _worker(pipe):
     from webdoc_index import parse_document
     pipe.send('ready')
@@ -48,12 +52,14 @@ def _closed(doc_id):
                 headings=[], links=[], requirements=[], tests=[], body='',
                 access=malformed_access(), access_groups=[])
 
-def bounded_parse(doc_id, component, text):
+def bounded_parse(doc_id, component, text, raise_on_busy=False):
     global _process, _pipe
     # A marker count and nesting ceiling also bounds JSON and table extraction.
     if len(text) > MAX_BYTES or text.count('<!--') > 4096:
         return _closed(doc_id)
     if not _lock.acquire(timeout=BUDGET):
+        if raise_on_busy:
+            raise ParserBusyError("document parser busy; retry shortly")
         return _closed(doc_id)
     try:
         if _process is None or not _process.is_alive():

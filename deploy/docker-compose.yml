@@ -1,0 +1,91 @@
+# WebDocs Hardened Production Stack
+#
+# Quick start:
+#   1. Copy deploy/config.production.example.json -> ./data/config.json and edit
+#      allowedHosts, auth.smtp, auth.trustedProxies (include the Docker bridge
+#      gateway IP if Caddy/Nginx runs on the host, or attach your proxy to
+#      webdoc_internal), and sources.
+#   2. Create a .env file (chmod 600) next to this compose file:
+#        WEBDOC_AUTH_KEY=<openssl rand -hex 32>
+#        WEBDOC_SMTP_PASSWORD=<your-smtp-password-or-leave-blank-for-local-relay>
+#   3. Create persistent directories owned by UID/GID 10001:
+#        mkdir -p ./data/docs ./data/auth ./data/index
+#        sudo chown -R 10001:10001 ./data/docs ./data/auth ./data/index
+#   4. Start the stack:
+#        docker compose -f deploy/docker-compose.yml up -d --build
+#   5. Bootstrap the first passwordless admin (offline, never over HTTP):
+#        docker exec -it webdoc python -B /app/bootstrap_admin.py \
+#          --config /data/config.json --username admin --email you@example.com --passwordless
+#   6. Optionally mint a scoped MCP Bearer token for your AI client:
+#        docker exec -it webdoc python -B /app/manage_tokens.py \
+#          --config /data/config.json create --owner admin --name "ai-assistant" \
+#          --scopes docs:read,docs:write,images:write --days 30
+
+services:
+  webdoc:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: webdoc
+    restart: unless-stopped
+    # Bind strictly to host loopback; expose publicly ONLY through TLS reverse proxy (Caddy/Nginx).
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      WEBDOC_CONFIG: /data/config.json
+      WEBDOC_INDEX_DIR: /data/index
+      WEBDOC_AUTH_KEY: "${WEBDOC_AUTH_KEY:?Set WEBDOC_AUTH_KEY (32+ random bytes) in .env}"
+      WEBDOC_SMTP_PASSWORD: "${WEBDOC_SMTP_PASSWORD:-}"
+    volumes:
+      - ./data/config.json:/data/config.json:ro
+      - ./data/docs:/data/docs:rw
+      - ./data/auth:/data/auth:rw
+      - ./data/index:/data/index:rw
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: "1.5"
+    networks:
+      - webdoc_internal
+
+  # Optional $0 self-hosted outbound-only SMTP relay (send-only, zero inbound mailboxes).
+  # Uncomment this service if your VPS permits outbound TCP/25 and you have SPF/DKIM/DMARC
+  # + PTR configured on your domain; then set auth.smtp.host = "smtp-relay", port = 25,
+  # allowInsecureRelay = true in config.json.
+  #
+  # smtp-relay:
+  #   image: boky/postfix:latest
+  #   container_name: webdoc-smtp-relay
+  #   restart: unless-stopped
+  #   environment:
+  #     ALLOWED_SENDER_DOMAINS: "example.com"
+  #     HOSTNAME: "mail.example.com"
+  #     POSTFIX_myorigin: "example.com"
+  #     # Optional: relay through a free external SMTP provider if port 25 is blocked:
+  #     # RELAYHOST: "[smtp.provider.example]:587"
+  #     # RELAYHOST_USERNAME: "apikey"
+  #     # RELAYHOST_PASSWORD: "${WEBDOC_SMTP_PASSWORD}"
+  #   cap_drop:
+  #     - ALL
+  #   cap_add:
+  #     - CHOWN
+  #     - DAC_OVERRIDE
+  #     - NET_BIND_SERVICE
+  #     - SETGID
+  #     - SETUID
+  #   security_opt:
+  #     - no-new-privileges:true
+  #   mem_limit: 256m
+  #   networks:
+  #     - webdoc_internal
+
+networks:
+  webdoc_internal:
+    driver: bridge

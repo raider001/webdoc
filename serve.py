@@ -14,6 +14,7 @@ Usage:
 """
 import argparse
 import base64
+import concurrent.futures
 import gzip
 import hashlib
 import hmac
@@ -25,10 +26,14 @@ import secrets
 import threading
 import time
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 import webdoc_access
+import webdoc_audit
 import webdoc_auth
+import webdoc_mail
+import webdoc_qr
+import webdoc_tokens
 
 try:
     import webdoc_index
@@ -41,9 +46,53 @@ APP_DIR = os.path.join(HERE, "app")
 # Request body ceilings. Without these a single request can pin an arbitrary
 # amount of memory, and the JSON APIs have no business receiving megabytes.
 MAX_DOC_BODY = 2 * 1024 * 1024
+MAX_IMAGE_BODY = 16 * 1024 * 1024
 MAX_JSON_BODY = 1 * 1024 * 1024
 MAX_AUTH_BODY = 16 * 1024
 MAX_DATA_BYTES = 2 * 1024 * 1024
+STREAM_THRESHOLD_BYTES = 256 * 1024
+
+# Safe asset extensions allowed to be served from /docs/<source>/.
+# Executable web types (.html, .htm, .js, .mjs, .php, etc.) are intentionally excluded.
+ALLOWED_DOC_EXTS = frozenset({
+    ".md", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+    ".glb", ".gltf", ".bin",
+    ".mp3", ".ogg", ".wav", ".flac", ".m4a",
+    ".pdf", ".csv", ".json", ".xml", ".txt",
+})
+SANDBOXED_ASSET_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; sandbox"
+
+# Runtime static allowlist for APP_DIR: blocks dev harnesses (when auth/https/readOnly),
+# TypeScript/Svelte sources, .bak files, .d.ts declarations, and dotfiles.
+APP_ALLOWED_ROOT_FILES = frozenset({"index.html", "favicon.ico"})
+APP_ALLOWED_DIRS = frozenset({"css", "js", "build", "icons", "assets", "data", "thirdpartyrenderer"})
+APP_DENIED_EXTS = frozenset({".ts", ".svelte", ".map", ".bak", ".py", ".md"})
+
+HOST_ENTRY_RE = re.compile(r"^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::([0-9]{1,5}))?$")
+
+
+def _normalize_authority(host_str, default_port=None):
+    """Canonical lowercase host[:port], stripping default port when matched."""
+    s = str(host_str or "").strip().lower()
+    if not s or not HOST_ENTRY_RE.match(s):
+        return None
+    if s.startswith("["):
+        end = s.find("]")
+        if end < 0:
+            return None
+        host_part = s[:end + 1]
+        rest = s[end + 1:]
+        port = int(rest[1:]) if rest.startswith(":") else None
+    elif ":" in s:
+        host_part, port_s = s.rsplit(":", 1)
+        port = int(port_s)
+    else:
+        host_part, port = s, None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    if port is not None and default_port is not None and port == default_port:
+        port = None
+    return f"{host_part}:{port}" if port is not None else host_part
 
 
 class _Missing(Exception):
@@ -82,6 +131,11 @@ CONTENT_TYPES = {
     ".woff2": "font/woff2",
     ".glb": "model/gltf-binary",
     ".gltf": "model/gltf+json",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
     ".txt": "text/plain; charset=utf-8",
 }
 
@@ -123,9 +177,9 @@ def load_config(path):
         cfg = json.load(fh)
     hosts = cfg.get("allowedHosts")
     if hosts is not None and (not isinstance(hosts, list) or not hosts or any(
-            not isinstance(h, str) or not re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):[0-9]{1,5}", h)
+            not isinstance(h, str) or _normalize_authority(h) is None
             for h in hosts)):
-        raise SystemExit("config error: allowedHosts must contain explicit host:port authorities")
+        raise SystemExit("config error: allowedHosts must contain valid host or host:port authorities")
     projects = cfg.get("projects")
     legacy = projects is None
     if legacy:
@@ -189,9 +243,12 @@ def load_config(path):
     plugins = cfg.get("plugins", [])
     if not isinstance(plugins, list):
         raise SystemExit("config error: 'plugins' must be a list of plugin names")
-    # Accounts + access groups. Absent or "enabled": false means the server behaves
-    # exactly as it always has: no sign-in, anonymous read AND write.
-    auth = webdoc_auth.AuthConfig(cfg.get("auth"), HERE)
+    served_over_https = bool(cfg.get("servedOverHttps", False))
+    # Accounts + access groups. Absent or "enabled": false means no sign-in.
+    try:
+        auth = webdoc_auth.AuthConfig(cfg.get("auth"), HERE, served_over_https=served_over_https)
+    except ValueError as exc:
+        raise SystemExit("config error: " + str(exc))
     # Which meta relations an access lock is inherited along. "next" (Recommended
     # next) is the default; add "assumes" to follow prerequisite edges too.
     propagate_via = cfg.get("auth", {}).get("propagateVia") if isinstance(cfg.get("auth"), dict) else None
@@ -208,11 +265,24 @@ def load_config(path):
             raise SystemExit(
                 "config error: the auth folder %s overlaps the source '%s' (%s); "
                 "move usersFile outside every served source" % (auth.auth_dir, src["name"], src["path"]))
+    raw_mcp = cfg.get("mcp") if isinstance(cfg.get("mcp"), dict) else {}
+    mcp_cfg = {
+        "enabled": bool(raw_mcp.get("enabled", False)),
+        "maxCallsPerMinute": max(10, min(6000, _as_int(raw_mcp.get("maxCallsPerMinute"), 120))),
+        "maxWritesPerHour": max(1, min(5000, _as_int(raw_mcp.get("maxWritesPerHour"), 120))),
+        "maxDeletesPerHour": max(1, min(500, _as_int(raw_mcp.get("maxDeletesPerHour"), 20))),
+    }
     return {
         "readOnly": bool(cfg.get("readOnly", False)),
         "allowedHosts": cfg.get("allowedHosts"),
-        "servedOverHttps": bool(cfg.get("servedOverHttps", False)),
+        "servedOverHttps": served_over_https,
         "maxDocBodyBytes": max(1, min(16 * 1024 * 1024, _as_int(cfg.get("maxDocBodyBytes"), MAX_DOC_BODY))),
+        "maxImageBodyBytes": max(1024, min(32 * 1024 * 1024, _as_int(cfg.get("maxImageBodyBytes"), MAX_IMAGE_BODY))),
+        "maxSourceDiskBytes": max(0, _as_int(cfg.get("maxSourceDiskBytes"), 512 * 1024 * 1024)),
+        "maxRevisionsPerDoc": max(0, min(500, _as_int(cfg.get("maxRevisionsPerDoc"), 30))),
+        "maxWorkers": max(4, min(256, _as_int(cfg.get("maxWorkers"), 32))),
+        "maxConnectionsPerIp": max(4, min(512, _as_int(cfg.get("maxConnectionsPerIp"), 64))),
+        "mcp": mcp_cfg,
         "projects": projects,
         "legacy": legacy,
         "siteTitle": cfg.get("siteTitle", "Documentation"),
@@ -221,13 +291,7 @@ def load_config(path):
         "testResults": cfg.get("testResults"),
         "plugins": [str(p) for p in plugins],
         "indexBody": bool(cfg.get("indexBody", False)),
-        # A preview worktree can reuse the real source config while keeping its
-        # writable SQLite index separate from the live dashboard's index.
         "indexDir": os.environ.get("WEBDOC_INDEX_DIR") or cfg.get("indexDir"),
-        # Seconds between background filesystem re-scans that pick up .md files
-        # added/edited/removed OUTSIDE the app (a text editor, git, etc). 0/false
-        # disables the watcher; the app's own writes (PUT/DELETE) stay instant
-        # regardless, since those already call index.update_doc/delete_doc directly.
         "watchIntervalSec": cfg.get("watchIntervalSec", 3),
         "sources": sources,
         "auth": auth,
@@ -368,22 +432,66 @@ class DocHandler(BaseHTTPRequestHandler):
     def version_string(self):
         return self.server_version
 
+    _READONLY_AUTH_POSTS = frozenset({
+        "/api/auth/login",
+        "/api/auth/logout",
+        "/api/auth/otp/request",
+        "/api/auth/otp/verify",
+        "/api/auth/totp/verify",
+    })
+
+    def _default_scheme_port(self):
+        return 443 if self.config.get("servedOverHttps") else 80
+
+    def _origin_matches_host(self, origin, host, expected_scheme=None):
+        if not origin or origin == "null":
+            return False
+        try:
+            parsed = urllib.parse.urlparse(origin)
+        except ValueError:
+            return False
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False
+        if expected_scheme and parsed.scheme != expected_scheme:
+            return False
+        scheme_default = 443 if parsed.scheme == "https" else 80
+        norm_origin = _normalize_authority(parsed.netloc, default_port=scheme_default)
+        norm_host = _normalize_authority(host, default_port=scheme_default)
+        return bool(norm_origin and norm_host and norm_origin == norm_host)
+
     def parse_request(self):
         if not super().parse_request():
             return False
         hosts = self.headers.get_all("Host") or []
         port = self.server.server_port
         allowed = self.config.get("allowedHosts")
+        default_port = self._default_scheme_port()
         if allowed is None:
             allowed = ["127.0.0.1:" + str(port), "localhost:" + str(port), "[::1]:" + str(port)]
-        if len(hosts) != 1 or hosts[0].lower() not in {h.lower() for h in allowed}:
+            norm_allowed = {_normalize_authority(h) for h in allowed}
+            norm_req = _normalize_authority(hosts[0]) if len(hosts) == 1 else None
+        else:
+            norm_allowed = {_normalize_authority(h, default_port=default_port) for h in allowed}
+            norm_req = _normalize_authority(hosts[0], default_port=default_port) if len(hosts) == 1 else None
+        if len(hosts) != 1 or not norm_req or norm_req not in norm_allowed:
             self._drain_early_body()
             self._json(403, {"error": "host refused"})
             return False
         if self.config.get("readOnly") and self.command not in ("GET", "HEAD"):
-            self._drain_early_body()
-            self._json(405, {"error": "read-only"}, [("Allow", "GET, HEAD")])
-            return False
+            # F-03: In read-only mode with private auth enabled, allow session
+            # sign-in/out POSTs (zero content/account writes) while refusing
+            # every mutation route with 405.
+            req_path = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
+            auth_cfg = self.config.get("auth")
+            allow_ro_auth = (
+                self.command == "POST"
+                and bool(auth_cfg and auth_cfg.enabled)
+                and req_path in self._READONLY_AUTH_POSTS
+            )
+            if not allow_ro_auth:
+                self._drain_early_body()
+                self._json(405, {"error": "read-only"}, [("Allow", "GET, HEAD")])
+                return False
         return True
 
     def _drain_early_body(self):
@@ -415,61 +523,84 @@ class DocHandler(BaseHTTPRequestHandler):
     # land a body that no check ever approved. Writes are rare; a single lock is
     # the honest fix.
     write_lock = threading.Lock()
-    login_limiter = None      # strict, per ACCOUNT
-    ip_limiter = None         # loose, per SOURCE ADDRESS (a proxy is one address)
+    login_limiter = None      # strict, per IP+ACCOUNT composite
+    ip_limiter = None         # loose, per SOURCE ADDRESS
     register_limiter = None
+    otp_email_limiter = None
+    otp_ip_limiter = None
+    api_limiter = None
+    upload_limiter = None
+    run_limiter = None
+    mcp_call_limiter = None
+    mcp_write_limiter = None
+    mcp_delete_limiter = None
+    otps = None               # webdoc_auth.OtpStore
+    challenges = None         # webdoc_auth.ChallengeStore
+    mailer = None             # webdoc_mail.Mailer
+    tokens = None             # webdoc_tokens.TokenStore
+    audit = webdoc_audit.NullAuditLogger()
     csp = None        # the Content-Security-Policy header value, built at start-up
+
+    def _audit(self, event, *, actor=None, auth_method=None, token_id=None,
+               resource=None, outcome="allow", detail=None):
+        p = getattr(self, "principal", None)
+        if actor is None and p is not None and p.authenticated:
+            actor = p.username
+        if auth_method is None and p is not None:
+            auth_method = p.auth_method
+        if token_id is None and p is not None and p.token is not None:
+            token_id = p.token.id
+        proj = getattr(self, "project", None)
+        proj_name = proj.get("name") if isinstance(proj, dict) else None
+        self.audit.log(
+            event, actor=actor, auth_method=auth_method or "anonymous",
+            token_id=token_id, ip=self._client_ip(), project=proj_name,
+            resource=resource, outcome=outcome, detail=detail,
+        )
 
     # ---- per-request identity ---------------------------------------------
     def _begin(self):
-        """Resolve who is calling, once per request, before any routing.
-
-        Sets self.principal (never None), self.session (the live session record or
-        None) and self.gate (the single object every access decision goes through).
-        """
+        """Resolve who is calling, once per request, before any routing."""
         self._select_project()
         self._extra_cookies = []
-        self._asset_cache = {}      # folder -> readable, memoised for this request
+        self._asset_cache = {}
         cfg = self.config["auth"]
         self.principal = webdoc_auth.anonymous_principal(cfg)
         self.session = None
         if cfg.enabled and self.sessions is not None:
-            cookies = webdoc_auth.parse_cookies(self.headers.get("Cookie"))
-            # A background poll is not activity. The app asks for the index status
-            # every few seconds; counting that as a touch made sessionIdleMinutes
-            # unreachable for as long as a tab stayed open.
+            cookies = webdoc_auth.parse_cookies(self.headers.get_all("Cookie"))
             path_now = urllib.parse.urlparse(self.path).path
-            touch = not path_now.startswith("/api/index/status")
-            sess = self.sessions.get(cookies.get(webdoc_auth.SESSION_COOKIE), touch=touch)
+            is_bg = path_now.startswith("/api/index/status") or self.headers.get("X-WebDoc-Background") == "1"
+            sess_cookie = webdoc_auth.session_cookie_name(cfg.cookie_secure)
+            sess_tok = cookies.get(sess_cookie) or (None if cfg.cookie_secure else cookies.get(webdoc_auth.SESSION_COOKIE))
+            sess = self.sessions.get(sess_tok, touch=not is_bg)
             if sess:
                 rec = self.users.get(sess["username"]) if self.users else None
                 if rec and not rec.get("disabled"):
                     self.principal = webdoc_auth.make_principal(cfg, rec)
                     self.session = sess
                 else:
-                    # The account vanished or was disabled mid-session: drop it.
                     self.sessions.destroy_user(sess["username"])
-        # The ACL map is authoritative only once the index has finished building.
-        # While it is building - or if it failed outright - an empty map must NOT
-        # read as "nothing is restricted", so the gate is marked not-ready and
-        # every document request answers 503 instead of handing out the file.
         ready = bool(self.index) and self.index.state == "ready"
         acl = self.index.access_map() if (cfg.enabled and ready) else {}
         self.gate = webdoc_access.Gate(cfg, self.principal, acl, ready=ready or not cfg.enabled)
 
     def _select_project(self):
-        # Resolve from an explicit URL parameter, or the globally unique mount.
-        # Instance attributes only: concurrent tabs never change a shared index.
         cfg = type(self).config
         projects = cfg.get("projects")
-        if not projects:  # existing embedded/test handlers remain compatible
+        if not projects:
             return
         url = urllib.parse.urlsplit(self.path)
         qs = urllib.parse.parse_qs(url.query)
         requested = qs.get("project", [None])[0]
         path = urllib.parse.unquote(url.path)
-        match = re.match(r"/(?:docs|api/(?:tests|auto|xml|results))/([^/]+)", path)
+        match = re.match(r"/(?:docs|api/(?:tests|auto|xml|results|trash|history))/([^/]+)", path)
         source = match.group(1) if match else qs.get("source", [None])[0]
+        if not source:
+            # Support ?doc=<source>/<path> (POST /api/images) and ?src=<source>/<path> (/api/data/*).
+            ref = qs.get("doc", [None])[0] or qs.get("src", [None])[0]
+            if ref and "/" in str(ref).strip("/"):
+                source = str(ref).strip("/").split("/", 1)[0]
         owner = next((p for p in projects if any(s["name"] == source for s in p["sources"])), None)
         project = next((p for p in projects if p["name"] == requested), None) if requested else owner or projects[0]
         if not project or (owner and project is not owner):
@@ -480,30 +611,30 @@ class DocHandler(BaseHTTPRequestHandler):
             self.index = self.indexes.get(project["name"])
 
     def _client_ip(self):
-        """The address to rate-limit against.
-
-        X-Forwarded-For is believed ONLY when the peer is a configured trusted
-        proxy - otherwise any caller could forge a fresh identity for every login
-        attempt and walk straight past the limiter. With no proxy configured,
-        everyone behind one shares a bucket, which is why the per-IP threshold is
-        deliberately looser than the per-account one.
-        """
+        """Extract client IP safely across ALL X-Forwarded-For headers (F-07)."""
         try:
             peer = self.client_address[0]
         except Exception:
             return "?"
         cfg = self.config["auth"]
         if peer in cfg.trusted_proxies:
-            fwd = self.headers.get("X-Forwarded-For")
-            if fwd:
-                # Right-most hop is the one this trusted proxy actually saw.
-                hop = fwd.split(",")[-1].strip()
-                if hop and len(hop) <= 64:
+            raw_headers = self.headers.get_all("X-Forwarded-For") or []
+            hops = []
+            for hdr in raw_headers:
+                for part in str(hdr).split(","):
+                    h = part.strip()
+                    if h and len(h) <= 64:
+                        hops.append(h)
+            # Walk backward from the peer-facing end, skipping trusted proxy hops.
+            for hop in reversed(hops):
+                if hop not in cfg.trusted_proxies:
                     return hop
+            if hops:
+                return hops[0]
         return peer
 
     # -- response helpers ---------------------------------------------------
-    def _security_headers(self):
+    def _security_headers(self, override_csp=None):
         cfg = self.config["auth"]
         if not cfg.security_headers:
             return
@@ -515,15 +646,16 @@ class DocHandler(BaseHTTPRequestHandler):
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
         if self.config.get("servedOverHttps"):
             self.send_header("Strict-Transport-Security", "max-age=31536000")
-        if self.csp:
-            self.send_header("Content-Security-Policy", self.csp)
+        csp_val = override_csp if override_csp is not None else self.csp
+        if csp_val:
+            self.send_header("Content-Security-Policy", csp_val)
 
-    def _emit_headers(self, status, ctype, length, extra=()):
+    def _emit_headers(self, status, ctype, length, extra=(), override_csp=None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store, must-revalidate")
-        self._security_headers()
+        self._security_headers(override_csp=override_csp)
         for name, value in extra:
             self.send_header(name, value)
         for cookie in getattr(self, "_extra_cookies", ()):
@@ -696,36 +828,30 @@ class DocHandler(BaseHTTPRequestHandler):
 
     # -- CSRF / origin -------------------------------------------------------
     def _same_origin(self):
-        """Reject a state-changing request whose Origin names a different site.
-        Belt to the SameSite cookie's braces - and the check that still holds if a
-        browser ever relaxes SameSite defaults."""
-        origin = self.headers.get("Origin")
+        """Reject a state-changing request whose Origin names a different site."""
+        origins = self.headers.get_all("Origin") or []
+        if len(origins) > 1:
+            return False
+        origin = origins[0] if origins else None
         if origin == "null":
             return False
         if not origin:
             return True                       # non-browser client, or same-origin navigation
         host = (self.headers.get("Host") or "").strip()
-        try:
-            parsed = urllib.parse.urlparse(origin)
-        except ValueError:
-            return False
-        return bool(parsed.netloc) and parsed.netloc == host
+        return self._origin_matches_host(origin, host)
 
     def _csrf_ok(self):
-        """Double-submit: the X-WebDoc-CSRF header must match the wd_csrf cookie,
-        and (once signed in) the token the session was issued.
-
-        A cross-site page can neither read our SameSite=Strict cookie nor set a
-        custom header without a CORS preflight we never answer, so a forged
-        request fails both halves.
-        """
-        if not self.config["auth"].enabled:
+        """Double-submit: the X-WebDoc-CSRF header must match the CSRF cookie,
+        and (once signed in) the token the session was issued."""
+        cfg = self.config["auth"]
+        if not cfg.enabled:
             return True
         sent = self.headers.get(webdoc_auth.CSRF_HEADER)
         if not sent:
             return False
-        cookies = webdoc_auth.parse_cookies(self.headers.get("Cookie"))
-        cookie_token = cookies.get(webdoc_auth.CSRF_COOKIE) or ""
+        cookies = webdoc_auth.parse_cookies(self.headers.get_all("Cookie"))
+        cname = webdoc_auth.csrf_cookie_name(cfg.cookie_secure)
+        cookie_token = cookies.get(cname) or ("" if cfg.cookie_secure else (cookies.get(webdoc_auth.CSRF_COOKIE) or ""))
         if not cookie_token or not hmac.compare_digest(str(sent), str(cookie_token)):
             return False
         if self.session and not hmac.compare_digest(str(sent), str(self.session["csrf"])):
@@ -785,7 +911,17 @@ class DocHandler(BaseHTTPRequestHandler):
             paths = (qs.get("p") or [])[:100]
             return self._json(200, {"resolved": idx.resolve((qs.get("base") or [""])[0], paths, gate)})
         if first == "graph":
-            return self._json(200, idx.graph(gate))
+            # ETag keyed on index epoch/generation + caller ACL view prevents repeated
+            # full-corpus serialization & gzip on unchanged graphs.
+            p_key = "%s:%s:%s:%s" % (
+                idx.epoch, idx.generation,
+                "admin" if self.principal.admin else (self.principal.username or "anon"),
+                ",".join(sorted(self.principal.groups)),
+            )
+            etag = '"' + hashlib.sha256(p_key.encode("utf-8")).hexdigest()[:24] + '"'
+            if self.headers.get("If-None-Match") == etag:
+                return self._send(304, b"", "application/json; charset=utf-8", [("ETag", etag)])
+            return self._json(200, idx.graph(gate), extra=[("ETag", etag)])
         if first == "coverage":
             return self._json(200, idx.coverage(gate))
         if first == "access":    # effective + declared ACL for one document
@@ -823,6 +959,8 @@ class DocHandler(BaseHTTPRequestHandler):
             "effective": {
                 "read": list(eff.get("read") or []) if eff.get("read") is not None else None,
                 "write": list(eff.get("write") or []) if eff.get("write") is not None else None,
+                "readUsers": list(eff.get("readUsers") or []) if eff.get("readUsers") is not None else None,
+                "writeUsers": list(eff.get("writeUsers") or []) if eff.get("writeUsers") is not None else None,
                 "hidden": bool(eff.get("hidden")),
                 "explicit": bool(eff.get("explicit")),
                 "inheritedFrom": list(eff.get("inheritedFrom") or ()),
@@ -830,7 +968,7 @@ class DocHandler(BaseHTTPRequestHandler):
             "canRead": self.gate.can_read(doc_id),
             "canWrite": not self.config.get("readOnly") and self.gate.can_write(doc_id) and not (self._source(doc_id.split('/', 1)[0]) or {}).get('readOnly'),
             "canEditAccess": not self.config.get("readOnly") and webdoc_access.can_edit_acl(cfg, self.principal),
-            "knownGroups": sorted(set(cfg.known_groups()) | set(self.index.access_groups() if self.index else [])),
+            "knownGroups": sorted(set(cfg.known_groups()) | set(self.index.access_groups(self.gate) if self.index else [])),
         })
 
     def _redacted_count(self, doc_id):
@@ -863,58 +1001,111 @@ class DocHandler(BaseHTTPRequestHandler):
                 return self._json(403, {"error": "administrators only"})
             return self._json(200, {"users": self.users.list_users(),
                                     "groups": [cfg.groups[k] for k in sorted(cfg.groups)]})
+        if first == "tokens":
+            if not cfg.enabled or self.tokens is None:
+                return self._json(404, {"error": "tokens unavailable"})
+            if not self.principal.authenticated:
+                return self._json(401, {"error": "Sign in first."})
+            owner = None if self.principal.admin else self.principal.username
+            return self._json(200, {
+                "tokens": self.tokens.list_tokens(owner=owner),
+                "allScopes": list(webdoc_tokens.ALL_SCOPES),
+                "maxDays": cfg.max_token_days,
+                "mcpEnabled": bool((self.config.get("mcp") or {}).get("enabled")),
+            })
         return self._json(404, {"error": "unknown auth endpoint"})
 
     def _auth_me(self):
-        """Identity + the CSRF token this browser must echo on every write.
-
-        Also the ONLY place a wd_csrf cookie is minted, so the client can call it
-        once at boot and be able to write from then on.
-        """
+        """Identity + the CSRF token this browser must echo on every write."""
         cfg = self.config["auth"]
         csrf = self.session["csrf"] if self.session else None
         if cfg.enabled and not csrf:
-            # Anonymous callers still need a token: sign-in and registration are
-            # themselves state-changing and must not be forgeable cross-site.
-            cookies = webdoc_auth.parse_cookies(self.headers.get("Cookie"))
-            # Reuse the caller's token only if it LOOKS like one we issued. It is
-            # attacker-controlled and about to be written into a Set-Cookie header,
-            # where a stray ";" would inject cookie attributes.
-            csrf = cookies.get(webdoc_auth.CSRF_COOKIE) or ""
-            if not webdoc_auth.TOKEN_RE.match(csrf):
-                csrf = secrets.token_urlsafe(32)
+            # Never reflect an arbitrary caller-provided anonymous cookie back into Set-Cookie.
+            # Mint a fresh token whenever there is no active session (blocks cookie-tossing Login CSRF).
+            csrf = secrets.token_urlsafe(32)
         if cfg.enabled:
+            cname = webdoc_auth.csrf_cookie_name(cfg.cookie_secure)
             self._set_cookie(webdoc_auth.cookie_header(
-                webdoc_auth.CSRF_COOKIE, csrf, http_only=False, secure=cfg.cookie_secure,
+                cname, csrf, http_only=False, secure=cfg.cookie_secure,
                 max_age=cfg.session_max_hours * 3600))
+        include_groups = self._readable_site()
         return self._json(200, {
-            "auth": cfg.to_json(),
+            "auth": cfg.to_json(include_groups=include_groups),
             "user": self.principal.to_json() if self.principal.authenticated else None,
             "csrf": csrf,
             "canWrite": not self.config.get("readOnly") and webdoc_access.can_write(cfg, self.principal, webdoc_access.UNRESTRICTED),
             "canEditAccess": not self.config.get("readOnly") and webdoc_access.can_edit_acl(cfg, self.principal),
             "needsBootstrap": False,  # administrator creation is an offline CLI step
+            "mcpEnabled": bool((self.config.get("mcp") or {}).get("enabled")) and self.principal.authenticated,
         })
 
     def _auth_route_post(self, rest):
         cfg = self.config["auth"]
         if not cfg.enabled:
             return self._json(404, {"error": "accounts are disabled on this server"})
-        first = rest.strip("/").split("/", 1)[0]
+        parts = [p for p in rest.strip("/").split("/") if p]
+        first = parts[0] if parts else ""
+        second = parts[1] if len(parts) > 1 else ""
         if first == "login":
             return self._auth_login()
         if first == "logout":
             return self._auth_logout()
+        if first == "otp":
+            if second == "request":
+                return self._auth_otp_request()
+            if second == "verify":
+                return self._auth_otp_verify()
+            return self._json(404, {"error": "unknown auth endpoint"})
+        if first == "totp":
+            if second == "verify":
+                return self._auth_totp_verify()
+            if second == "setup":
+                return self._auth_totp_setup()
+            if second == "confirm":
+                return self._auth_totp_confirm()
+            if second == "disable":
+                return self._auth_totp_disable()
+            return self._json(404, {"error": "unknown auth endpoint"})
+        if first == "tokens":
+            return self._tokens_post()
         if first == "register":
             return self._auth_register()
         if first == "password":
             return self._auth_change_password()
         if first == "users":
-            return self._auth_admin_users(rest.strip("/").split("/")[1:])
+            return self._auth_admin_users(parts[1:])
         return self._json(404, {"error": "unknown auth endpoint"})
+
+    def _complete_factor1_login(self, rec, method="password"):
+        """After Factor 1 (password or email OTP) passes, require TOTP 2FA if enabled/mandatory."""
+        cfg = self.config["auth"]
+        if cfg.totp_policy != "off" and rec.get("totpEnabled"):
+            ch = self.challenges.create(rec["username"], kind="verify")
+            self._audit("auth.challenge", actor=rec["username"], outcome="allow",
+                        detail={"method": method, "kind": "totp_verify"})
+            return self._json(200, {
+                "ok": True, "totpRequired": True, "challengeToken": ch,
+                "message": "Enter the 6-digit code from your authenticator app (or a recovery code).",
+            })
+        if cfg.totp_required_for(rec):
+            secret_b32 = webdoc_auth.totp_generate_secret()
+            uri = webdoc_auth.totp_uri(secret_b32, rec.get("email") or rec["username"], cfg.totp_issuer)
+            ch = self.challenges.create(rec["username"], kind="enroll", pending_secret=secret_b32)
+            self._audit("auth.challenge", actor=rec["username"], outcome="allow",
+                        detail={"method": method, "kind": "totp_enroll"})
+            return self._json(200, {
+                "ok": True, "totpEnrollRequired": True, "challengeToken": ch,
+                "secret": secret_b32, "otpauthUri": uri, "qr": webdoc_qr.encode_qr(uri),
+                "message": "Two-factor authentication is required for your account. Scan the QR code and enter the 6-digit code.",
+            })
+        self._audit("auth.login", actor=rec["username"], auth_method="session", outcome="allow",
+                    detail={"method": method})
+        return self._start_session(rec)
 
     def _auth_login(self):
         cfg = self.config["auth"]
+        if cfg.login_mode == "email_otp":
+            return self._json(403, {"error": "Password login is disabled. Sign in with a one-time email code."})
         body = self._read_json(MAX_AUTH_BODY)
         if body is None:
             return self._json(400, {"error": "invalid request"})
@@ -922,57 +1113,258 @@ class DocHandler(BaseHTTPRequestHandler):
         password = str(body.get("password") or "")
         ip = self._client_ip()
         user_key = webdoc_auth.normalize_username(username)
-        # Two limiters with different jobs. Per-ACCOUNT is strict: it stops many
-        # hosts hammering one password. Per-ADDRESS is loose: it stops one host
-        # spraying many accounts, but must not lock a whole office (or everyone
-        # behind a reverse proxy) out because one colleague fat-fingered a login.
-        wait = self.login_limiter.retry_after("user:" + user_key) or self.ip_limiter.retry_after("ip:" + ip)
+        # Atomic reservation BEFORE slow scrypt/PBKDF2 (closes TOCTOU burst race),
+        # keyed on IP + IP:user composite so a remote attacker cannot lock out admin from another IP.
+        pair_key = "pair:%s:%s" % (ip, user_key)
+        ip_key = "ip:" + ip
+        wait = self.login_limiter.reserve(pair_key)
         if wait:
             return self._json(429, {"error": "Too many attempts. Try again in %d seconds." % wait,
                                     "retryAfter": wait}, extra=[("Retry-After", str(wait))])
-        rec, reason = self.users.verify(username, password)
+        wait_ip = self.ip_limiter.reserve(ip_key)
+        if wait_ip:
+            self.login_limiter.release(pair_key, failed=False)
+            return self._json(429, {"error": "Too many attempts. Try again in %d seconds." % wait_ip,
+                                    "retryAfter": wait_ip}, extra=[("Retry-After", str(wait_ip))])
+        try:
+            rec, reason = self.users.verify(username, password)
+        except Exception:
+            self.login_limiter.release(pair_key, failed=True)
+            self.ip_limiter.release(ip_key, failed=True)
+            raise
         if not rec:
-            self.ip_limiter.fail("ip:" + ip)
-            self.login_limiter.fail("user:" + user_key)
+            self.login_limiter.release(pair_key, failed=True)
+            self.ip_limiter.release(ip_key, failed=True)
+            self._audit("auth.login", actor=user_key or None, outcome="deny", detail={"reason": reason})
             if reason == "disabled":
                 return self._json(403, {"error": "That account is awaiting approval or has been disabled."})
-            # One message for "no such user" and "wrong password": the pair is what
-            # turns a login form into an account-enumeration oracle.
             return self._json(401, {"error": "Incorrect username or password."})
-        # Only the ACCOUNT bucket is cleared. Clearing the address bucket would let
-        # anyone holding one valid credential reset it between guesses and spray
-        # every other account without limit.
-        self.login_limiter.reset("user:" + user_key)
-        return self._start_session(rec)
+        self.login_limiter.release(pair_key, failed=False)
+        self.ip_limiter.release(ip_key, failed=False)
+        self.login_limiter.reset(pair_key)
+        return self._complete_factor1_login(rec, method="password")
 
-    def _start_session(self, rec):
-        """Issue a brand-new session (and CSRF token) - never reuse an existing
-        one, so a token planted before sign-in cannot be ridden afterwards."""
+    def _auth_otp_request(self):
+        """Dispatch a one-time 8-digit sign-in code via outbound-only SMTP.
+
+        Always answers 200 with identical wording whether or not the email exists
+        so an attacker cannot enumerate accounts.
+        """
         cfg = self.config["auth"]
-        old = webdoc_auth.parse_cookies(self.headers.get("Cookie")).get(webdoc_auth.SESSION_COOKIE)
+        if cfg.login_mode == "password":
+            return self._json(403, {"error": "Email code login is not enabled on this server."})
+        body = self._read_json(MAX_AUTH_BODY)
+        if body is None:
+            return self._json(400, {"error": "invalid request"})
+        email = webdoc_mail.normalize_email(body.get("email") or "")
+        ok, msg = webdoc_mail.validate_email(email)
+        if not ok:
+            return self._json(400, {"error": msg})
+        ip = self._client_ip()
+        wait = self.otp_ip_limiter.hit_or_limit("otpip:" + ip)
+        if wait:
+            return self._json(429, {"error": "Too many code requests. Try again in %d seconds." % wait,
+                                    "retryAfter": wait}, extra=[("Retry-After", str(wait))])
+        wait_email = self.otp_email_limiter.hit_or_limit("otpemail:" + email)
+        if wait_email:
+            return self._json(429, {"error": "Too many code requests. Try again in %d seconds." % wait_email,
+                                    "retryAfter": wait_email}, extra=[("Retry-After", str(wait_email))])
+
+        generic = {"ok": True, "message": "If an account exists for that email, a sign-in code has been sent."}
+        rec = self.users.get_by_email(email) if self.users else None
+        if not rec or rec.get("disabled"):
+            self._audit("auth.otp.request", actor=email, outcome="deny", detail={"reason": "unknown_or_disabled"})
+            return self._json(200, generic)
+
+        code, cooldown = self.otps.issue(email)
+        if not code:
+            # Stay silent about account existence; do not leak cooldown vs unknown.
+            return self._json(200, generic)
+        try:
+            self.mailer.send_otp(
+                email, code,
+                site_title=self.config.get("siteTitle", "WebDocs"),
+                expires_minutes=max(1, cfg.otp_ttl_seconds // 60),
+                client_ip=ip,
+            )
+            self._audit("auth.otp.request", actor=rec["username"], outcome="allow")
+        except Exception as exc:
+            self.otps.clear(email)
+            print("  ! OTP email send failed:", exc)
+            self._audit("auth.otp.request", actor=rec["username"], outcome="error")
+            return self._json(503, {"error": "Could not send sign-in code right now. Contact an administrator."})
+        return self._json(200, generic)
+
+    def _auth_otp_verify(self):
+        """Verify an 8-digit one-time email code and proceed to TOTP or session."""
+        cfg = self.config["auth"]
+        if cfg.login_mode == "password":
+            return self._json(403, {"error": "Email code login is not enabled on this server."})
+        body = self._read_json(MAX_AUTH_BODY)
+        if body is None:
+            return self._json(400, {"error": "invalid request"})
+        email = webdoc_mail.normalize_email(body.get("email") or "")
+        code = str(body.get("code") or "")
+        ip = self._client_ip()
+        pair_key = "otpv:%s:%s" % (ip, email)
+        wait = self.login_limiter.retry_after(pair_key) or self.ip_limiter.retry_after("ip:" + ip)
+        if wait:
+            return self._json(429, {"error": "Too many attempts. Try again in %d seconds." % wait,
+                                    "retryAfter": wait}, extra=[("Retry-After", str(wait))])
+        if not self.otps.verify(email, code):
+            self.login_limiter.fail(pair_key)
+            self.ip_limiter.fail("ip:" + ip)
+            self._audit("auth.otp.verify", actor=email, outcome="deny")
+            return self._json(401, {"error": "Invalid or expired sign-in code."})
+        rec = self.users.get_by_email(email)
+        if not rec or rec.get("disabled"):
+            self._audit("auth.otp.verify", actor=email, outcome="deny", detail={"reason": "disabled"})
+            return self._json(403, {"error": "That account is awaiting approval or has been disabled."})
+        self.login_limiter.reset(pair_key)
+        return self._complete_factor1_login(rec, method="email_otp")
+
+    def _auth_totp_verify(self):
+        """Complete Step 2 of login: verify TOTP / recovery code or mandatory enrollment."""
+        cfg = self.config["auth"]
+        body = self._read_json(MAX_AUTH_BODY)
+        if body is None:
+            return self._json(400, {"error": "invalid request"})
+        ch_token = str(body.get("challengeToken") or "")
+        code = str(body.get("code") or "")
+        ip = self._client_ip()
+        wait = self.ip_limiter.retry_after("totp:" + ip)
+        if wait:
+            return self._json(429, {"error": "Too many attempts. Try again in %d seconds." % wait,
+                                    "retryAfter": wait}, extra=[("Retry-After", str(wait))])
+        ch = self.challenges.get(ch_token)
+        if not ch:
+            self.ip_limiter.fail("totp:" + ip)
+            return self._json(401, {"error": "Sign-in challenge expired. Please sign in again."})
+        rec = self.users.get(ch["username"])
+        if not rec or rec.get("disabled"):
+            self.challenges.destroy(ch_token)
+            return self._json(403, {"error": "Account is unavailable."})
+
+        if ch["kind"] == "enroll":
+            secret_b32 = ch.get("pending_secret") or ""
+            ok, matched_step = webdoc_auth.totp_verify(secret_b32, code)
+            if not ok:
+                self.ip_limiter.fail("totp:" + ip)
+                left = self.challenges.consume_failure(ch_token)
+                self._audit("auth.totp.enroll", actor=rec["username"], outcome="deny")
+                msg = "Invalid authenticator code." if left else "Too many invalid codes. Sign in again."
+                return self._json(401, {"error": msg})
+            recovery = webdoc_auth.generate_recovery_codes(8)
+            self.users.enable_totp(rec["username"], secret_b32, recovery, last_step=matched_step)
+            self.challenges.destroy(ch_token)
+            self._audit("auth.totp.enroll", actor=rec["username"], outcome="allow")
+            return self._start_session(self.users.get(rec["username"]), extra_body={"recoveryCodes": recovery})
+
+        ok, used = self.users.verify_totp_or_recovery(rec["username"], code)
+        if not ok:
+            self.ip_limiter.fail("totp:" + ip)
+            left = self.challenges.consume_failure(ch_token)
+            self._audit("auth.totp.verify", actor=rec["username"], outcome="deny")
+            msg = "Invalid authenticator or recovery code." if left else "Too many invalid codes. Sign in again."
+            return self._json(401, {"error": msg})
+        self.challenges.destroy(ch_token)
+        self._audit("auth.totp.verify", actor=rec["username"], outcome="allow", detail={"used": used})
+        return self._start_session(self.users.get(rec["username"]))
+
+    def _auth_totp_setup(self):
+        """Start TOTP 2FA enrollment for the signed-in user (returns local QR matrix)."""
+        cfg = self.config["auth"]
+        if cfg.totp_policy == "off":
+            return self._json(403, {"error": "Two-factor authentication is disabled on this server."})
+        if not self.principal.authenticated:
+            return self._json(401, {"error": "Sign in first."})
+        rec = self.users.get(self.principal.username)
+        if not rec:
+            return self._json(404, {"error": "No such account."})
+        secret_b32 = webdoc_auth.totp_generate_secret()
+        uri = webdoc_auth.totp_uri(secret_b32, rec.get("email") or rec["username"], cfg.totp_issuer)
+        return self._json(200, {
+            "ok": True,
+            "secret": secret_b32,
+            "otpauthUri": uri,
+            "qr": webdoc_qr.encode_qr(uri),
+        })
+
+    def _auth_totp_confirm(self):
+        cfg = self.config["auth"]
+        if cfg.totp_policy == "off":
+            return self._json(403, {"error": "Two-factor authentication is disabled on this server."})
+        if not self.principal.authenticated:
+            return self._json(401, {"error": "Sign in first."})
+        body = self._read_json(MAX_AUTH_BODY)
+        if body is None:
+            return self._json(400, {"error": "invalid request"})
+        secret_b32 = str(body.get("secret") or "").strip().upper()
+        code = str(body.get("code") or "")
+        if not re.fullmatch(r"[A-Z2-7]{16,64}", secret_b32):
+            return self._json(400, {"error": "invalid TOTP secret"})
+        ok, matched_step = webdoc_auth.totp_verify(secret_b32, code)
+        if not ok:
+            return self._json(400, {"error": "That 6-digit code did not match. Check your device clock and try again."})
+        recovery = webdoc_auth.generate_recovery_codes(8)
+        self.users.enable_totp(self.principal.username, secret_b32, recovery, last_step=matched_step)
+        self._audit("auth.totp.enable", actor=self.principal.username, outcome="allow")
+        return self._json(200, {"ok": True, "recoveryCodes": recovery})
+
+    def _auth_totp_disable(self):
+        cfg = self.config["auth"]
+        if not self.principal.authenticated:
+            return self._json(401, {"error": "Sign in first."})
+        rec = self.users.get(self.principal.username)
+        if not rec:
+            return self._json(404, {"error": "No such account."})
+        if cfg.totp_required_for(rec):
+            return self._json(403, {"error": "Two-factor authentication is mandatory for your account."})
+        body = self._read_json(MAX_AUTH_BODY)
+        if body is None:
+            return self._json(400, {"error": "invalid request"})
+        ok, _used = self.users.verify_totp_or_recovery(self.principal.username, str(body.get("code") or ""))
+        if not ok:
+            return self._json(403, {"error": "Enter a valid authenticator or recovery code to disable 2FA."})
+        self.users.disable_totp(self.principal.username)
+        self._audit("auth.totp.disable", actor=self.principal.username, outcome="allow")
+        return self._json(200, {"ok": True})
+
+    def _start_session(self, rec, extra_body=None):
+        """Issue a brand-new session (and CSRF token) using __Host- cookies on HTTPS."""
+        cfg = self.config["auth"]
+        sname = webdoc_auth.session_cookie_name(cfg.cookie_secure)
+        cname = webdoc_auth.csrf_cookie_name(cfg.cookie_secure)
+        cookies = webdoc_auth.parse_cookies(self.headers.get_all("Cookie"))
+        old = cookies.get(sname) or cookies.get(webdoc_auth.SESSION_COOKIE)
         if old:
             self.sessions.destroy(old)
         token, csrf = self.sessions.create(rec["username"])
         self.users.touch_login(rec["username"])
         self._set_cookie(webdoc_auth.cookie_header(
-            webdoc_auth.SESSION_COOKIE, token, http_only=True, secure=cfg.cookie_secure,
+            sname, token, http_only=True, secure=cfg.cookie_secure,
             max_age=cfg.session_max_hours * 3600))
         self._set_cookie(webdoc_auth.cookie_header(
-            webdoc_auth.CSRF_COOKIE, csrf, http_only=False, secure=cfg.cookie_secure,
+            cname, csrf, http_only=False, secure=cfg.cookie_secure,
             max_age=cfg.session_max_hours * 3600))
         principal = webdoc_auth.make_principal(cfg, rec)
-        return self._json(200, {"ok": True, "user": principal.to_json(), "csrf": csrf})
+        payload = {"ok": True, "user": principal.to_json(), "csrf": csrf}
+        if extra_body:
+            payload.update(extra_body)
+        return self._json(200, payload)
 
     def _auth_logout(self):
         cfg = self.config["auth"]
-        token = webdoc_auth.parse_cookies(self.headers.get("Cookie")).get(webdoc_auth.SESSION_COOKIE)
+        sname = webdoc_auth.session_cookie_name(cfg.cookie_secure)
+        cname = webdoc_auth.csrf_cookie_name(cfg.cookie_secure)
+        cookies = webdoc_auth.parse_cookies(self.headers.get_all("Cookie"))
+        token = cookies.get(sname) or cookies.get(webdoc_auth.SESSION_COOKIE)
         if token:
             self.sessions.destroy(token)
-        self._set_cookie(webdoc_auth.clear_cookie_header(webdoc_auth.SESSION_COOKIE, secure=cfg.cookie_secure))
-        self._set_cookie(webdoc_auth.clear_cookie_header(webdoc_auth.CSRF_COOKIE, secure=cfg.cookie_secure,
-                                                         http_only=False))
+        self._set_cookie(webdoc_auth.clear_cookie_header(sname, secure=cfg.cookie_secure))
+        self._set_cookie(webdoc_auth.clear_cookie_header(cname, secure=cfg.cookie_secure, http_only=False))
+        self._audit("auth.logout", outcome="allow")
         return self._json(200, {"ok": True})
-
 
     def _auth_change_password(self):
         cfg = self.config["auth"]
@@ -984,20 +1376,23 @@ class DocHandler(BaseHTTPRequestHandler):
         current = str(body.get("currentPassword") or "")
         new = str(body.get("newPassword") or "")
         ip = self._client_ip()
-        wait = self.login_limiter.retry_after("pw:" + ip)
+        pw_key = "pw:%s:%s" % (ip, webdoc_auth.normalize_username(self.principal.username))
+        wait = self.login_limiter.reserve(pw_key)
         if wait:
             return self._json(429, {"error": "Too many attempts. Try again in %d seconds." % wait})
         rec, _reason = self.users.verify(self.principal.username, current)
         if not rec:
-            self.login_limiter.fail("pw:" + ip)
+            self.login_limiter.release(pw_key, failed=True)
+            self._audit("auth.password.change", outcome="deny")
             return self._json(403, {"error": "Your current password is not correct."})
+        self.login_limiter.release(pw_key, failed=False)
+        self.login_limiter.reset(pw_key)
         ok, msg = webdoc_auth.validate_password(new, cfg.password_min_length)
         if not ok:
             return self._json(400, {"error": msg})
         self.users.set_password(self.principal.username, new)
-        # Changing a password invalidates every session, including this one, then
-        # issues a fresh one so the tab the user is in keeps working.
         self.sessions.destroy_user(self.principal.username)
+        self._audit("auth.password.change", outcome="allow")
         return self._start_session(self.users.get(self.principal.username))
 
     # -- administration ------------------------------------------------------
@@ -1014,31 +1409,46 @@ class DocHandler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "username required"})
         rec = self.users.get(target)
         if action == "create":
+            email = str(body.get("email") or "").strip()
             password = str(body.get("password") or "")
-            ok, msg = webdoc_auth.validate_password(password, cfg.password_min_length)
-            if not ok:
-                return self._json(400, {"error": msg})
+            if cfg.login_mode == "email_otp" and not password:
+                ok, msg = webdoc_mail.validate_email(email)
+                if not ok:
+                    return self._json(400, {"error": msg})
+                password = None
+            else:
+                ok, msg = webdoc_auth.validate_password(password, cfg.password_min_length)
+                if not ok:
+                    return self._json(400, {"error": msg})
             created, err = self.users.create(
                 target, password, body.get("displayName"),
                 groups=self._clean_groups(body.get("groups")), admin=bool(body.get("admin")),
-                disabled=bool(body.get("disabled")))
+                disabled=bool(body.get("disabled")), email=email or None)
             if err:
                 return self._json(409, {"error": err})
+            self._audit("admin.user.create", resource=created["username"], outcome="allow",
+                        detail={"admin": created["admin"], "email": created.get("email")})
             return self._json(201, {"ok": True, "user": webdoc_auth.public_user(created)})
         if not rec:
             return self._json(404, {"error": "No such account."})
         if action == "update":
             self._guard_last_admin(rec, body)
+            if "email" in body:
+                _, emsg = self.users.set_email(target, body.get("email"))
+                if emsg:
+                    return self._json(400, {"error": emsg})
             if "groups" in body:
                 self.users.set_groups(target, self._clean_groups(body.get("groups")))
             if "admin" in body:
                 self.users.set_admin(target, bool(body.get("admin")))
             if "disabled" in body:
                 self.users.set_disabled(target, bool(body.get("disabled")))
+                if body.get("disabled") and self.tokens is not None:
+                    self.tokens.revoke_user(target)
             if "displayName" in body:
                 self.users.set_display_name(target, body.get("displayName"))
-            # A permission change must bite immediately, not at the next sign-in.
             self.sessions.destroy_user(target)
+            self._audit("admin.user.update", resource=target, outcome="allow")
             return self._json(200, {"ok": True, "user": webdoc_auth.public_user(self.users.get(target))})
         if action == "reset-password":
             password = str(body.get("password") or "")
@@ -1047,14 +1457,24 @@ class DocHandler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": msg})
             self.users.set_password(target, password)
             self.sessions.destroy_user(target)
+            self._audit("admin.user.reset_password", resource=target, outcome="allow")
+            return self._json(200, {"ok": True})
+        if action == "reset-totp":
+            self.users.disable_totp(target)
+            self.sessions.destroy_user(target)
+            self._audit("admin.user.reset_totp", resource=target, outcome="allow")
             return self._json(200, {"ok": True})
         if action == "delete":
             if webdoc_auth.normalize_username(target) == webdoc_auth.normalize_username(self.principal.username):
                 return self._json(400, {"error": "You cannot delete the account you are signed in as."})
-            if rec.get("admin") and self.users.admin_count(cfg.admin_groups) <= 1:
+            was_admin = bool(rec.get("admin")) or cfg.is_admin_groups(rec.get("groups") or ())
+            if was_admin and self.users.admin_count(cfg.admin_groups) <= 1:
                 return self._json(400, {"error": "That is the last administrator."})
             self.users.delete(target)
             self.sessions.destroy_user(target)
+            if self.tokens is not None:
+                self.tokens.revoke_user(target)
+            self._audit("admin.user.delete", resource=target, outcome="allow")
             return self._json(200, {"ok": True})
         return self._json(404, {"error": "unknown action"})
 
@@ -1082,17 +1502,53 @@ class DocHandler(BaseHTTPRequestHandler):
         known = set(cfg.known_groups())
         return [g for g in webdoc_auth.normalize_groups(raw) if g in known]
 
-    def _file(self, fspath):
+    def _file(self, fspath, sandbox=False):
+        ctype = content_type(fspath)
+        override_csp = SANDBOXED_ASSET_CSP if sandbox else None
+        try:
+            size = os.path.getsize(fspath)
+        except OSError:
+            return self._json(404, {"error": "not found"})
+        # Stream large non-gzippable binaries (3D models, audio, images, PDFs) in 64 KiB
+        # chunks instead of allocating the entire file in RAM per concurrent request (F-10).
+        if not gzippable(ctype) and size > STREAM_THRESHOLD_BYTES:
+            try:
+                fh = open(fspath, "rb")
+            except OSError:
+                return self._json(404, {"error": "not found"})
+            try:
+                self._emit_headers(200, ctype, size, override_csp=override_csp)
+                if self.command != "HEAD":
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            finally:
+                fh.close()
+            return True
         try:
             with open(fspath, "rb") as fh:
                 data = fh.read()
         except OSError:
             return self._json(404, {"error": "not found"})
-        if content_type(fspath).startswith("text/html"):
-            # Match the universal-newline text used by _inline_script_hashes
-            # and the browser's HTML parser, even after a CRLF checkout.
+        if ctype.startswith("text/html"):
             data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-        self._send_static(200, data, content_type(fspath))
+        if sandbox:
+            if not gzippable(ctype):
+                self._emit_headers(200, ctype, len(data), override_csp=override_csp)
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                return True
+            extra = [("Vary", "Accept-Encoding")]
+            if len(data) >= GZIP_MIN_BYTES and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+                data = gzip.compress(data, 5)
+                extra.append(("Content-Encoding", "gzip"))
+            self._emit_headers(200, ctype, len(data), extra=extra, override_csp=override_csp)
+            if self.command != "HEAD":
+                self.wfile.write(data)
+            return True
+        self._send_static(200, data, ctype)
 
     def _source(self, name):
         for s in self.config["sources"]:
@@ -1147,20 +1603,15 @@ class DocHandler(BaseHTTPRequestHandler):
     def _asset_readable(self, source, rel_child):
         """Whether a non-Markdown file (an image, an XML report) may be served.
 
-        A file carries no metadata of its own, so it borrows its answer from the
-        documents around it, in two steps:
-
-        1. If any page in the library LINKS to it, it is exactly as visible as
-           those pages: readable if the caller can read at least one of them. That
-           is the honest rule - a diagram embedded in a public page is public, and
-           the same diagram embedded only in a locked page is locked.
-        2. If nothing links to it, fall back to the folder: every document in the
-           nearest folder above it that has any must be readable. Nothing in the
-           app can surface an unreferenced file, so being strict there costs
-           nobody anything.
-
-        Step 1 exists because the folder rule alone was unusable: one locked page
-        at a source root made every logo and diagram at that level disappear.
+        F-01 hardened rule:
+        1. Determine the asset's nearest ancestor folder holding documents.
+        2. If that folder holds ONLY unreadable documents (a restricted-only
+           chapter/folder), cross-folder referrers from outside that folder are
+           IGNORED so an attacker cannot unlock restricted assets by linking to
+           them from a public page.
+        3. Otherwise (a mixed or public folder, such as a shared logo beside a
+           locked page at root), referencing documents govern visibility, falling
+           back to all sibling documents in the nearest non-empty folder.
         """
         if blocked_path(self._source(source), rel_child):
             return False
@@ -1169,28 +1620,32 @@ class DocHandler(BaseHTTPRequestHandler):
         if not self.index:
             return self._readable_site()
         asset_path = source + "/" + rel_child
+        folder = asset_path.rsplit("/", 1)[0]
+
+        # Inspect nearest document-bearing folder (memoised per request).
+        if folder not in self._asset_cache:
+            probe = folder
+            siblings = []
+            while True:
+                siblings = self.index.docs_in_folder(probe)
+                if siblings or "/" not in probe:
+                    break
+                probe = probe.rsplit("/", 1)[0]
+            any_readable = (not siblings and self._readable_site()) or any(self.gate.can_read(d) for d in siblings)
+            all_readable = self._readable_site() if not siblings else all(self.gate.can_read(d) for d in siblings)
+            self._asset_cache[folder] = (probe, bool(siblings), any_readable, all_readable)
+
+        anchor_folder, has_siblings, any_readable, all_readable = self._asset_cache[folder]
         referrers = self.index.asset_referrers(asset_path)
         if referrers:
+            if has_siblings and not any_readable:
+                # Asset lives inside a restricted-only folder: only accept referrers
+                # inside the SAME restricted folder subtree (never cross-folder links).
+                prefix_lc = anchor_folder.lower() + "/"
+                scoped = [d for d in referrers if d.lower().startswith(prefix_lc)]
+                return any(self.gate.can_read(d) for d in scoped)
             return any(self.gate.can_read(d) for d in referrers)
-        folder = asset_path.rsplit("/", 1)[0]
-        # Memoised per request: a directory listing asks this once per file, and
-        # every file in the same folder resolves to the same query.
-        if folder in self._asset_cache:
-            return self._asset_cache[folder]
-        # Walk UP to the nearest folder that actually holds documents. A folder of
-        # nothing but images has no ACL of its own; without this it fell through to
-        # "any signed-in account", so dropping a diagram beside a locked chapter -
-        # in its own subfolder - published it.
-        probe = folder
-        siblings = []
-        while True:
-            siblings = self.index.docs_in_folder(probe)
-            if siblings or "/" not in probe:
-                break
-            probe = probe.rsplit("/", 1)[0]
-        ok = self._readable_site() if not siblings else all(self.gate.can_read(d) for d in siblings)
-        self._asset_cache[folder] = ok
-        return ok
+        return all_readable
 
     def _res_url(self, s):
         """Resolve a source's automated-results reference to a fetchable URL. A
@@ -1228,6 +1683,23 @@ class DocHandler(BaseHTTPRequestHandler):
 
     def _site_json(self):
         cfg = self.config
+        readable = self._readable_site()
+        if not readable:
+            # F-06: On a private site before sign-in, expose ONLY the minimal policy
+            # needed to render the sign-in screen - never internal projects, sources,
+            # component IDs, plugin lists, or access group names.
+            return self._json(200, {
+                "readOnly": bool(cfg.get("readOnly", False)),
+                "siteTitle": cfg["siteTitle"],
+                "defaultDoc": None,
+                "legacy": cfg.get("legacy", False),
+                "project": None,
+                "projects": [],
+                "theme": cfg["theme"],
+                "plugins": [],
+                "auth": cfg["auth"].to_json(include_groups=False),
+                "sources": [],
+            })
         self._json(200, {
             "readOnly": bool(cfg.get("readOnly", False)),
             "siteTitle": cfg["siteTitle"],
@@ -1239,10 +1711,7 @@ class DocHandler(BaseHTTPRequestHandler):
                           "sources": [s["name"] for s in p["sources"]]} for p in cfg.get("projects", [])],
             "theme": cfg["theme"],
             "plugins": cfg.get("plugins", []),
-            # The auth block is published unauthenticated on purpose: the browser
-            # has to know whether to render a sign-in wall before it can sign in.
-            # It carries policy only - never an account, never a token.
-            "auth": cfg["auth"].to_json(),
+            "auth": cfg["auth"].to_json(include_groups=True),
             "sources": [
                 {"name": s["name"], "url": "/docs/" + s["name"] + "/",
                  "component": s["component"], "testResults": self._res_url(s)}
@@ -1264,12 +1733,20 @@ class DocHandler(BaseHTTPRequestHandler):
         """Every verb enters here: resolve the caller once, run the route, and turn
         a policy refusal into a clean 400 instead of a stack trace."""
         if self.config.get("readOnly") and self.command not in ("GET", "HEAD"):
-            return self._json(405, {"error": "read-only"}, [("Allow", "GET, HEAD")])
+            req_path = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
+            auth_cfg = self.config.get("auth")
+            allow_ro_auth = (
+                self.command == "POST"
+                and bool(auth_cfg and auth_cfg.enabled)
+                and req_path in self._READONLY_AUTH_POSTS
+            )
+            if not allow_ro_auth:
+                return self._json(405, {"error": "read-only"}, [("Allow", "GET, HEAD")])
         try:
             self._begin()
-        except _Refused as e:
+        except _Refused:
             return self._json(404, {"error": "request failed"})
-        except Exception as e:
+        except Exception:
             return self._json(500, {"error": "service unavailable"})
         try:
             fn()
@@ -1334,10 +1811,42 @@ class DocHandler(BaseHTTPRequestHandler):
         except KeyError: return self._not_found()
         except (ValueError, OSError) as exc: return self._json(400, {"error": "request failed"})
 
+    def _admin_docs_get(self):
+        cfg = self.config["auth"]
+        if not (cfg.enabled and self.principal.admin):
+            return self._json(403, {"error": "administrators only"})
+        if not self.index or self.index.state != "ready":
+            return self._json(503, {"error": "index building"})
+        return self._json(200, {
+            "sources": [
+                {"name": s["name"], "component": s.get("component") or "",
+                 "readOnly": bool(s.get("readOnly") or self.config.get("readOnly"))}
+                for s in self.config["sources"]
+            ],
+            "groups": [cfg.groups[k] for k in sorted(cfg.groups)],
+            "users": self.users.list_users(),
+            "docs": self.index.admin_list_docs(),
+            "readOnly": bool(self.config.get("readOnly")),
+        })
+
     def _post(self):
         path = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
+        if path == "/mcp":
+            import webdoc_mcp
+            return webdoc_mcp.handle_mcp_request(self)
         if path == "/api/runs":
             return self._runs_post()
+        if path == "/api/images":
+            return self._images_post()
+        if path.startswith("/api/admin/docs/"):
+            if not self._guard_mutation():
+                return
+            if hasattr(self, "_admin_docs_post"):
+                return self._admin_docs_post(path[len("/api/admin/docs/"):].strip("/"))
+            return self._json(403, {"error": "server is read-only"})
+        if path.startswith("/api/trash/") and path.endswith("/restore"):
+            src_name = path[len("/api/trash/"):-len("/restore")].strip("/")
+            return self._trash_restore_post(src_name)
         if not path.startswith("/api/auth/"):
             return self._json(405, {"error": "unsupported"})
         # Sign-in and registration change server state, so they are CSRF-guarded
@@ -1346,18 +1855,85 @@ class DocHandler(BaseHTTPRequestHandler):
             return
         return self._auth_route_post(path[len("/api/auth/"):])
 
+    def _history_get(self, rest):
+        if not self._readable_site():
+            return self._deny(what="history")
+        if self._acl_blocked():
+            return self._not_ready()
+        rest = rest.strip("/")
+        name, _, rel = rest.partition("/")
+        src = self._source(name)
+        if not src or not rel or blocked_path(src, rel) or not rel.lower().endswith(".md"):
+            return self._not_found()
+        fspath = safe_join(src["path"], rel)
+        if not fspath or not os.path.isfile(fspath):
+            return self._not_found()
+        doc_id = self._doc_id_for(src, fspath)
+        if not self.gate.can_read(doc_id):
+            return self._not_found() if self.gate.is_hidden(doc_id) else self._deny(self.gate.eff(doc_id))
+        canon_rel = os.path.relpath(fspath, src["path"]).replace("\\", "/")
+        stem = re.sub(r"\.md$", "", canon_rel, flags=re.I).strip("/")
+        hist_dir = os.path.join(src["path"], ".webdoc-history", *stem.split("/"))
+        revs = []
+        if os.path.isdir(hist_dir):
+            for fn in sorted(os.listdir(hist_dir), reverse=True):
+                if fn.endswith(".md"):
+                    try:
+                        revs.append({"revision": fn, "size": os.path.getsize(os.path.join(hist_dir, fn))})
+                    except OSError:
+                        pass
+        return self._json(200, {"id": doc_id, "revisions": revs})
+
+    def _app_path_allowed(self, rel_path):
+        """Restrict APP_DIR static serving to compiled runtime assets (F-09)."""
+        clean = rel_path.replace("\\", "/").lstrip("/")
+        if not clean:
+            return False
+        parts = clean.split("/")
+        if any(not p or p.startswith(".") for p in parts):
+            return False
+        leaf_lc = parts[-1].lower()
+        if leaf_lc.endswith(".d.ts") or ".bak" in leaf_lc:
+            return False
+        ext = os.path.splitext(leaf_lc)[1]
+        if ext in APP_DENIED_EXTS:
+            return False
+        if len(parts) == 1:
+            return leaf_lc in APP_ALLOWED_ROOT_FILES
+        top = parts[0].lower()
+        if top in APP_ALLOWED_DIRS:
+            return True
+        # Allow /dev/ conformance harnesses ONLY on local unauthenticated dev checkouts.
+        if top == "dev" and not self.config["auth"].enabled and not self.config.get("servedOverHttps") and not self.config.get("readOnly"):
+            return True
+        return False
+
     def route(self):
         path = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
+        if path == "/mcp":
+            return self._json(405, {"error": "use POST for /mcp"}, [("Allow", "POST")])
         if path == "/api/runs" or path.startswith("/api/runs/"):
             return self._runs_get(path)
         if path == "/site.json":
             return self._site_json()
+        if path == "/api/admin/docs":
+            return self._admin_docs_get()
         if path.startswith("/api/auth/"):
             return self._auth_route_get(path[len("/api/auth/"):])
         if path.startswith("/api/index/"):
+            if self.api_limiter is not None and not path.startswith("/api/index/status"):
+                wait = self.api_limiter.hit_or_limit("api:" + self._client_ip())
+                if wait:
+                    return self._json(429, {"error": "Too many requests"}, [("Retry-After", str(wait))])
             return self._index_route(path[len("/api/index/"):])
         if path.startswith("/api/data/"):
             return self._data_get(path[len("/api/data/"):])
+        if path.startswith("/api/history/"):
+            return self._history_get(path[len("/api/history/"):])
+        if path.startswith("/api/trash/"):
+            if hasattr(self, "_trash_list"):
+                return self._trash_list(path[len("/api/trash/"):])
+            return self._json(404, {"error": "not found"})
         if path.startswith("/api/tests/"):
             return self._tests_get(path[len("/api/tests/"):])
         if path.startswith("/api/auto/"):
@@ -1370,9 +1946,10 @@ class DocHandler(BaseHTTPRequestHandler):
             return self.route_docs(path[len("/docs/"):])
         if path in ("", "/"):
             path = "/index.html"
-        # The app shell itself is always served: the sign-in screen is part of it,
-        # so gating it would leave a signed-out visitor with a blank page.
-        fspath = safe_join(APP_DIR, path.lstrip("/"))
+        rel_app = path.lstrip("/")
+        if not self._app_path_allowed(rel_app):
+            return self._json(404, {"error": "not found"})
+        fspath = safe_join(APP_DIR, rel_app)
         if fspath and os.path.isfile(fspath):
             return self._file(fspath)
         return self._json(404, {"error": "not found", "path": path})
@@ -1539,17 +2116,15 @@ class DocHandler(BaseHTTPRequestHandler):
             return self._doc_file(src, fspath)
         if rel.lower().endswith(('.sqlite','.sqlite-wal','.sqlite-shm')):
             return self._not_found()
-        # The per-source results sidecars are served through this same mount.
-        # They are index data, not documents, and have their own filtered API -
-        # serving the raw file would hand over results for pages the caller
-        # cannot read.
+        # F-09: Enforce safe extension allowlist for files served under /docs/ so
+        # executable web files (.html, .js, .mjs, etc.) are never served same-origin.
+        ext = os.path.splitext(fspath)[1].lower()
+        if ext not in ALLOWED_DOC_EXTS:
+            return self._not_found()
         if os.path.basename(fspath) in (self.TESTS_FILE, self.AUTO_FILE):
             if not self._can_write_source(name):
                 return self._not_found()
         if not self._asset_readable(name, rel):
-            # 403 confirms the file exists; 404 does not. Only say "forbidden"
-            # when the folder itself is visible - otherwise probing filenames one
-            # at a time would map out a folder that is meant to be invisible.
             folder = (name + "/" + rel).rsplit("/", 1)[0]
             level = self.index.tree(folder, self.gate) if self.index else None
             visible = bool(level and (level["docs"] or level["folders"]))
@@ -1558,7 +2133,7 @@ class DocHandler(BaseHTTPRequestHandler):
             return self._not_found()
         if rel.lower().endswith(".xml") and not self._can_run_source(name):
             return self._reader_xml(fspath, name)
-        return self._file(fspath)
+        return self._file(fspath, sandbox=True)
 
     def _reader_xml(self, path, source):
         import xml.etree.ElementTree as ET
@@ -1774,32 +2349,104 @@ def session_sweeper(sessions, interval=300):
             print("  ! session sweep failed:", e)
 
 
+class PooledHTTPServer(HTTPServer):
+    """Bounded thread-pool HTTPServer with per-IP concurrency limit (F-10).
+
+    Replaces unbounded ThreadingHTTPServer thread spawning to resist slowloris
+    and connection-flood DoS while staying 100% Python standard library.
+    """
+    allow_reuse_address = True
+    request_queue_size = 128
+
+    def __init__(self, server_address, RequestHandlerClass, max_workers=32, max_per_ip=64):
+        super().__init__(server_address, RequestHandlerClass)
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(4, int(max_workers)), thread_name_prefix="webdoc-http"
+        )
+        self._max_per_ip = max(4, int(max_per_ip))
+        self._ip_lock = threading.Lock()
+        self._ip_active = {}
+
+    def process_request(self, request, client_address):
+        ip = client_address[0] if client_address else "?"
+        with self._ip_lock:
+            cur = self._ip_active.get(ip, 0)
+            if cur >= self._max_per_ip:
+                self.shutdown_request(request)
+                return
+            self._ip_active[ip] = cur + 1
+        try:
+            self._pool.submit(self._run_worker, request, client_address, ip)
+        except RuntimeError:
+            with self._ip_lock:
+                self._ip_active[ip] = max(0, self._ip_active.get(ip, 1) - 1)
+            self.shutdown_request(request)
+
+    def _run_worker(self, request, client_address, ip):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+            with self._ip_lock:
+                cur = self._ip_active.get(ip, 1) - 1
+                if cur <= 0:
+                    self._ip_active.pop(ip, None)
+                else:
+                    self._ip_active[ip] = cur
+
+    def server_close(self):
+        try:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        super().server_close()
+
+
 def setup_auth(cfg, host):
-    """Attach the account store, session store and rate limiters to the handler,
-    and print exactly what the security posture is - an operator should never have
-    to read the code to find out whether their server is open."""
+    """Attach account, session, OTP, TOTP, token, audit, and rate-limit stores."""
     auth = cfg["auth"]
+    mcp_cfg = cfg.get("mcp") or {}
     DocHandler.csp = build_csp(auth, cfg.get("plugins", []))
     if DocHandler.csp and inline_style_plugins(cfg.get("plugins", [])):
         print("  csp: inline styles allowed for the %s plugin; scripts stay hash-only"
               % ", ".join(inline_style_plugins(cfg.get("plugins", []))))
+    DocHandler.api_limiter = webdoc_auth.RateLimiter(300, 60, 15)
+    DocHandler.upload_limiter = webdoc_auth.RateLimiter(60, 300, 60)
+    DocHandler.run_limiter = webdoc_auth.RateLimiter(15, 3600, 300)
     if not auth.enabled:
+        DocHandler.audit = webdoc_audit.NullAuditLogger()
         print("  auth: DISABLED - " + ("global read-only mode" if cfg.get("readOnly") else "anyone who can reach this server can read AND edit every document"))
         if host not in ("127.0.0.1", "localhost", "::1"):
             print("        (bound to %s, so that means anyone on the network)" % host)
         return
-    DocHandler.users = webdoc_auth.UserStore(auth.users_file, auth.pbkdf2_iterations)
+    DocHandler.users = webdoc_auth.UserStore(auth.users_file, auth.pbkdf2_iterations, secret_key=auth.secret_key())
     DocHandler.sessions = webdoc_auth.SessionStore(
         idle_seconds=auth.session_idle_minutes * 60, absolute_seconds=auth.session_max_hours * 3600)
+    DocHandler.otps = webdoc_auth.OtpStore(
+        ttl_seconds=auth.otp_ttl_seconds, cooldown_seconds=auth.otp_cooldown_seconds, digits=auth.otp_digits)
+    DocHandler.challenges = webdoc_auth.ChallengeStore()
+    DocHandler.mailer = webdoc_mail.Mailer(auth.smtp)
+    DocHandler.tokens = webdoc_tokens.TokenStore(auth.tokens_file, max_days=auth.max_token_days)
+    DocHandler.audit = webdoc_audit.AuditLogger(auth.audit_file, enabled=auth.audit_enabled)
     DocHandler.login_limiter = webdoc_auth.RateLimiter(auth.max_login_failures, 300, auth.lockout_seconds)
     DocHandler.ip_limiter = webdoc_auth.RateLimiter(auth.max_login_failures * 6, 300, auth.lockout_seconds)
     DocHandler.register_limiter = webdoc_auth.RateLimiter(max(3, auth.max_login_failures // 2), 3600, 900)
+    DocHandler.otp_email_limiter = webdoc_auth.RateLimiter(3, 900, 300)
+    DocHandler.otp_ip_limiter = webdoc_auth.RateLimiter(20, 900, 300)
+    DocHandler.mcp_call_limiter = webdoc_auth.RateLimiter(mcp_cfg.get("maxCallsPerMinute", 120), 60, 30)
+    DocHandler.mcp_write_limiter = webdoc_auth.RateLimiter(mcp_cfg.get("maxWritesPerHour", 120), 3600, 300)
+    DocHandler.mcp_delete_limiter = webdoc_auth.RateLimiter(mcp_cfg.get("maxDeletesPerHour", 20), 3600, 600)
     threading.Thread(target=session_sweeper, args=(DocHandler.sessions,), daemon=True).start()
     n = DocHandler.users.count()
-    print("  auth: ENABLED - %d account(s), %s" % (
-        n, "registration open" if auth.allow_registration else "registration closed"))
+    print("  auth: ENABLED - %d account(s), mode=%s, totp=%s, %s" % (
+        n, auth.login_mode, auth.totp_policy,
+        "registration open" if auth.allow_registration else "registration closed"))
     print("        accounts: %s" % auth.users_file)
     print("        groups:   %s" % (", ".join(auth.known_groups()) or "(none declared)"))
+    if mcp_cfg.get("enabled"):
+        print("  mcp:  ENABLED at POST /mcp (Bearer API tokens only)")
     if auth.public_read:
         print("        publicRead is ON: unrestricted documents are readable without signing in")
     if n == 0 and auth.allow_registration:
@@ -1807,9 +2454,9 @@ def setup_auth(cfg, host):
     if n == 0 and not auth.allow_registration:
         print("        ! no accounts exist and registration is closed - nobody can sign in")
     if host not in ("127.0.0.1", "localhost", "::1") and not auth.cookie_secure:
-        print("        ! bound to %s over plain HTTP: passwords and session cookies travel in the clear."
+        print("        ! bound to %s over plain HTTP: credentials and session cookies travel in the clear."
               % host)
-        print("          Put this behind HTTPS and set auth.cookieSecure true.")
+        print("          Put this behind HTTPS and set servedOverHttps: true and auth.cookieSecure: true.")
 
 
 # Renderer plugins whose bring-your-own library styles itself inline. The
@@ -1888,13 +2535,23 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--read-only", action="store_true")
+    ap.add_argument("--unsafe-allow-unauthenticated", action="store_true",
+                    help="Explicitly allow binding a non-loopback host without auth or --read-only")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
     cfg["readOnly"] = cfg["readOnly"] or args.read_only
     if cfg["readOnly"]:
         cfg["auth"].allow_registration = False
-        cfg["auth"].public_read = True
+        # F-03: Never silently flip public_read=True! Honor configured auth.publicRead.
+    # F-08: Fail closed when binding publicly without auth or read-only mode.
+    if (args.host not in ("127.0.0.1", "localhost", "::1")
+            and not cfg["auth"].enabled and not cfg["readOnly"]
+            and not args.unsafe_allow_unauthenticated):
+        raise SystemExit(
+            "config error: refusing to bind %s with auth disabled and writes enabled; "
+            "enable auth, pass --read-only, bind 127.0.0.1, or pass --unsafe-allow-unauthenticated" % args.host
+        )
     DocHandler.config = cfg
     handler = handler_class(cfg["readOnly"])
     if not cfg["readOnly"]:
@@ -1925,7 +2582,11 @@ def main():
                 reconcile_projects()
         threading.Thread(target=watch_projects, daemon=True).start()
 
-    httpd = ThreadingHTTPServer((args.host, args.port), handler)
+    httpd = PooledHTTPServer(
+        (args.host, args.port), handler,
+        max_workers=cfg.get("maxWorkers", 32),
+        max_per_ip=cfg.get("maxConnectionsPerIp", 64),
+    )
     print(f"Web Document Tool  -  http://{args.host}:{args.port}")
     print(f"  site: {cfg['siteTitle']}")
     for s in cfg["sources"]:
@@ -1935,6 +2596,8 @@ def main():
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\nstopped")
+    finally:
+        httpd.server_close()
 
 
 if __name__ == "__main__":

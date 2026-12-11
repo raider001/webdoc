@@ -14,10 +14,11 @@ requirements it **Verifies**, and every row is one step — an **action** and it
 **expected response**. Test ids compose to `T_WD_{key}`; a requirement's
 **Verified By** column is calculated from these.
 
-These are the manual counterparts of `tests/test_access_control.py`, which drives
-the same behaviour against a real server process. Where the two overlap the
-automated suite is authoritative — it checks the HTTP surface directly, which is
-where the controls actually live.
+These are the manual counterparts of `tests/test_access_control.py` and
+`tests/unit/test_security_hardening.py`, which drive the same behaviour against
+a real server process. Where the two overlap the automated suite is
+authoritative — it checks the HTTP surface directly, which is where the controls
+actually live.
 
 <!--meta start {"test":"acc-disabled","name":"An open library stays open","verifies":["acc_1"],"steps":[{"action":"Start the server with no auth block in config.json","expected":"The start-up banner reads: auth: DISABLED"},{"action":"Open any document without signing in","expected":"It renders; there is no sign-in screen and no account button"},{"action":"Edit and save a document","expected":"The save succeeds"}]}-->
 <!--meta end {"test":"acc-disabled"}-->
@@ -48,3 +49,9 @@ where the controls actually live.
 
 <!--meta start {"test":"acc-server-side","name":"The browser is not the control","verifies":["acc_11"],"steps":[{"action":"Sign in as an account without access to a locked page, and request its .md URL directly with a command-line client carrying the session cookie","expected":"403, with the groups that would open it"},{"action":"Repeat with no cookie at all","expected":"403 with signInRequired set"},{"action":"Send a PUT to that page with a valid CSRF token","expected":"403; the file on disk is unchanged"},{"action":"Send a PUT to a writable page with no CSRF header","expected":"403; the file on disk is unchanged"}]}-->
 <!--meta end {"test":"acc-server-side"}-->
+
+<!--meta start {"test":"acc-users","name":"Per-user readUsers and writeUsers permissions enforce least privilege","verifies":["acc_13"],"steps":[{"action":"Create or edit a document with readUsers: [alice, bob], writeUsers: [bob], hidden: true and a Recommended-next child","expected":"Alice can read the document and child but cannot save edits; Bob can read and edit the document body"},{"action":"Sign in as Carol (not listed) and request both pages","expected":"Both return 404 and are absent from search, tree, and map"},{"action":"Wrap a section of a public page in access-start readUsers: [alice] and access-end","expected":"Alice sees the section; Bob sees a server-redacted restriction notice"}]}-->
+<!--meta end {"test":"acc-users"}-->
+
+<!--meta start {"test":"acc-admin-console","name":"Admin Console manages documents, per-document permissions, accounts and trash","verifies":["acc_14"],"steps":[{"action":"Sign in as a non-administrator and request /api/admin/docs or POST /api/admin/docs/create","expected":"Header Admin button is hidden and every admin API returns 403"},{"action":"Sign in as an administrator, open Admin -> Documents & Permissions, and create a new document restricted to a specific user","expected":"Document is created with its metadata access header and immediately enforces the rule"},{"action":"Edit the document's permissions inline and save","expected":"Only the metadata access block changes, the body is preserved, and a revision snapshot is recorded"},{"action":"Soft-delete the document from the Admin Console, then restore it from the Trash tab","expected":"The document moves to .webdoc-trash/ and restores intact to its original path"}]}-->
+<!--meta end {"test":"acc-admin-console"}-->

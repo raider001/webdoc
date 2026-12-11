@@ -17,14 +17,16 @@ This page explains the model. To switch it on, see
 
 There are three moving parts, and they are deliberately separate:
 
-- **Accounts** live in one JSON file outside every served folder. A password is
-  stored only as a PBKDF2-HMAC-SHA256 hash with a per-account salt; a session is
-  a random token held in the server's memory, never written to disk.
+- **Accounts** live in one JSON file outside every served folder. Passwords
+  are stored only as salted, iterated scrypt (or PBKDF2-HMAC-SHA256) hashes,
+  optional TOTP 2FA secrets are encrypted at rest with `WEBDOC_AUTH_KEY`, and
+  sessions are random tokens held in the server's memory, never written to disk.
 - **Groups** are declared once in `config.json`. A group is just a name — `staff`,
   `ops`, `release` — and an administrator decides who is in it.
 - **Access rules** live in the documents themselves, in the same `<!--meta-->`
-  header that already carries `title` and `next`. A rule names the groups that
-  may read (or modify) a page.
+  header that already carries `title` and `next`. A rule names the groups
+  (`read`, `write`) and/or individual accounts (`readUsers`, `writeUsers`) that
+  may read or modify a page.
 
 Putting the rules in the documents is the important choice. It means a
 permission travels with its page through a `git` commit, a rename or a backup,
@@ -41,15 +43,23 @@ A page declares its own rule in its metadata header:
 {
   "title": "Release process",
   "next": ["Docs/deploy"],
-  "access": { "read": ["release"], "write": ["release"] }
+  "access": {
+    "read": ["release"],
+    "readUsers": ["alex"],
+    "write": ["release"],
+    "writeUsers": ["alex"]
+  }
 }
 -->
 ```
 
-`read` names the groups that may open the page; `write` names those that may
-change it. Either may be omitted. A page with no `access` block at all is
-readable by anyone signed in — and by anyone at all if the server sets
-`publicRead`.
+`read` and `readUsers` name the groups and specific usernames that may open the
+page (either match grants read access); `write` and `writeUsers` name the groups
+and usernames that may change it. Reading is always a precondition for writing —
+a user listed in `writeUsers` must also be allowed to read the page. Any field
+may be omitted; a page with no `access` block at all is readable by anyone
+signed in (and by anyone at all if the server sets `publicRead`). Setting
+`"read": []` with no `readUsers` locks the page to administrators only.
 
 ## Locking a chapter: propagation down Recommended next
 
@@ -64,14 +74,16 @@ does everything `staging` recommends after it, for as far as the chain runs.
 Three rules govern how that inheritance behaves, and they exist because the
 alternatives all produce surprises:
 
-- **A page that declares its own `read` stops inheriting one.** Its rule wins
-  outright; propagation continues from it with *its* groups.
-- **Two paths union their groups.** If a page is reachable from a `release` page
-  *and* from an `ops` page, either group may read it — because a reader who was
-  allowed to walk that path must be able to keep walking it. Intersecting would
-  strand readers halfway through a chapter they were invited into.
-- **Cycles are safe.** Group sets only ever grow, so a `next` loop settles
-  instead of spinning.
+- **A page that declares its own `read` or `readUsers` stops inheriting one.**
+  Its rule wins outright; propagation continues from it with *its* groups and
+  users.
+- **Two paths union their allowed readers.** If a page is reachable from a
+  `release` page *and* from an `ops` page (or user-scoped parents), anyone
+  permitted on either path may read it — because a reader who was allowed to
+  walk that path must be able to keep walking it. Intersecting would strand
+  readers halfway through a chapter they were invited into.
+- **Cycles are safe.** Group and user sets only ever grow, so a `next` loop
+  settles instead of spinning.
 
 You can opt out at either end: `"propagate": false` stops a rule at the page that
 declares it, and `"inherit": false` makes a page ignore whatever is coming down
@@ -114,7 +126,7 @@ comment in the body:
 ```markdown
 Anyone may read this paragraph.
 
-<!--access start {"read": ["ops"], "label": "Production runbook"}-->
+<!--access start {"read": ["ops"], "readUsers": ["alex"], "label": "Production runbook"}-->
 
 ## Production runbook
 
@@ -173,6 +185,29 @@ access-management rights. Rewording the page is fine; rewriting its permissions
 is not. Deleting a restricted page needs the same right, because deleting a page
 deletes its rule with it.
 
+## Admin Console
+
+When accounts are enabled, administrators see an **Admin** button in the top
+header (and an **Admin Console…** entry in the account panel). It opens a
+three-tab management console backed by administrator-only, CSRF-protected APIs:
+
+- **Documents & Permissions** — Lists every indexed document across all sources
+  (including hidden pages), shows declared vs. inherited access rules, and lets
+  an administrator:
+  - **Create new documents** directly into any writable source with initial
+    access rules (`Unrestricted`, `Admins only`, or custom groups and specific
+    users for read/write plus `Hide completely`).
+  - **Edit per-document permissions inline** — toggle read/write groups,
+    individual user read/write access (`readUsers` / `writeUsers`), admins-only
+    lockout, or hidden visibility. Saving rewrites only the document's
+    `<!--meta-->` `access` block atomically and records a revision snapshot in
+    `.webdoc-history/`, leaving the Markdown body untouched.
+  - **Soft-delete documents** into `.webdoc-trash/` so mistakes can be recovered.
+- **Accounts** — Create accounts (password or email-OTP), assign access groups,
+  toggle administrator/disabled status, reset passwords, or reset TOTP 2FA.
+- **Trash** — Inspect soft-deleted documents per source and restore them back to
+  their original paths with one click.
+
 ## Seeing it on the map
 
 The [Map](Docs/features/map) is where the shape of all this becomes legible. Each
@@ -198,6 +233,8 @@ points:
 | `GET /docs/<source>/<dir>/` | Hidden pages and empty folders omitted |
 | Non-Markdown files | As visible as the pages that link to them (see below) |
 | `PUT` / `DELETE /docs/…` | Write on the page, plus ACL rights if a rule changed |
+| `GET /api/admin/docs`, `POST /api/admin/docs/{create,access,delete}` | Administrators only; mutations require CSRF and validate sources, paths, groups, and users |
+| `GET /api/trash/<source>`, `POST /api/trash/<source>/restore` | Administrators only; restore requires CSRF |
 | `/api/index/search` | Hidden dropped before paging; locked keep the title only |
 | `/api/index/tree` | Hidden omitted; locked flagged |
 | `/api/index/graph` | Hidden nodes and their edges removed; locked stripped of description |

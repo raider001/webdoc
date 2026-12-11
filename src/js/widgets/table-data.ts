@@ -99,7 +99,7 @@ export function createTableReader() {
       const source = tableSource(value);
       const key = JSON.stringify(source);
       const previous = cached?.source === key ? cached : undefined;
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = { 'X-WebDoc-Background': '1' };
       if (previous?.etag) headers['If-None-Match'] = previous.etag;
       const response = await fetch(dataSourceUrl(source), { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal, headers });
       if (response.status === 304 && previous) return previous.data;

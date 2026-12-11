@@ -6,15 +6,26 @@ import { render, fireEvent } from '@testing-library/svelte';
 // The mirror store, the form, the mode switch and the id generation are all real.
 const signIn = vi.fn();
 const register = vi.fn();
+const requestOtp = vi.fn();
+const verifyOtp = vi.fn();
+const verifyTotpChallenge = vi.fn();
 const auth = {
   enabled: true, loaded: true, user: null, csrf: null, needsBootstrap: false,
-  policy: { allowRegistration: true, requireApproval: false, passwordMinLength: 12, groups: [] },
+  policy: {
+    allowRegistration: true, requireApproval: false, passwordMinLength: 12,
+    loginMode: 'password' as 'password' | 'email_otp' | 'both',
+    totp: 'optional' as 'off' | 'optional' | 'admins' | 'required',
+    groups: [],
+  },
 };
 vi.mock('/js/auth.js', () => ({
   auth,
   onAuthChange: () => {},
   signIn: (...a: unknown[]) => signIn(...a),
   register: (...a: unknown[]) => register(...a),
+  requestOtp: (...a: unknown[]) => requestOtp(...a),
+  verifyOtp: (...a: unknown[]) => verifyOtp(...a),
+  verifyTotpChallenge: (...a: unknown[]) => verifyTotpChallenge(...a),
 }));
 
 const { default: SignInWall } = await import('./SignInWall.svelte');
@@ -32,9 +43,14 @@ function mountWall(props: ComponentProps<typeof SignInWall>) {
 beforeEach(() => {
   signIn.mockReset();
   register.mockReset();
+  requestOtp.mockReset();
+  verifyOtp.mockReset();
+  verifyTotpChallenge.mockReset();
   auth.needsBootstrap = false;
   auth.policy.allowRegistration = true;
   auth.policy.requireApproval = false;
+  auth.policy.loginMode = 'password';
+  auth.policy.totp = 'optional';
 });
 
 const wallOf = (container: HTMLElement): Element => container.querySelector('.auth-wall')!;
@@ -136,5 +152,55 @@ describe('SignInWall', () => {
     await fireEvent.click(container.querySelector('.auth-link')!);
     expect(nameField.hidden).toBe(false);
     expect(container.querySelector('.auth-hint')!.textContent).toBe('Passwords must be at least 12 characters.');
+  });
+
+  it('supports passwordless Email OTP login and mandatory TOTP SVG QR enrollment', async () => {
+    auth.policy.loginMode = 'email_otp';
+    auth.policy.allowRegistration = false;
+    requestOtp.mockResolvedValue({ ok: true, message: 'Code sent.' });
+    verifyOtp.mockResolvedValue({
+      ok: true,
+      totpEnrollRequired: true,
+      challengeToken: 'ch_123',
+      secret: 'JBSWY3DPEHPK3PXP',
+      qr: { version: 1, size: 21, quiet: 4, dark: [[0, 0], [1, 1], [2, 2]] },
+    });
+    verifyTotpChallenge.mockResolvedValue({
+      ok: true,
+      recoveryCodes: ['ABCDE-FGHIJ', 'KLMNP-QRSTU'],
+    });
+    const onSignedIn = vi.fn();
+    const { container } = mountWall({ onSignedIn });
+
+    // Step 1: submit email address
+    const emailInput = container.querySelector<HTMLInputElement>('input[type="email"]')!;
+    expect(emailInput).toBeTruthy();
+    await fireEvent.input(emailInput, { target: { value: 'admin@example.com' } });
+    await fireEvent.submit(container.querySelector('form')!);
+    expect(requestOtp).toHaveBeenCalledWith('admin@example.com');
+
+    // Step 2: submit 8-digit OTP code -> transitions to TOTP enrollment with SVG QR
+    const otpInput = container.querySelector<HTMLInputElement>('input')!;
+    await fireEvent.input(otpInput, { target: { value: '1234-5678' } });
+    await fireEvent.submit(container.querySelector('form')!);
+    expect(verifyOtp).toHaveBeenCalledWith('admin@example.com', '1234-5678');
+
+    // Pure SVG QR renders dark modules without innerHTML/{@html}
+    const qrSvg = container.querySelector('.auth-qr-box svg')!;
+    expect(qrSvg).toBeTruthy();
+    expect(qrSvg.querySelectorAll('rect').length).toBeGreaterThanOrEqual(4);
+
+    // Step 3: confirm 6-digit TOTP -> shows one-time recovery codes
+    const totpInput = container.querySelector<HTMLInputElement>('input')!;
+    await fireEvent.input(totpInput, { target: { value: '654321' } });
+    await fireEvent.submit(container.querySelector('form')!);
+    expect(verifyTotpChallenge).toHaveBeenCalledWith('ch_123', '654321');
+    expect(container.textContent).toContain('ABCDE-FGHIJ');
+    expect(onSignedIn).not.toHaveBeenCalled();
+
+    // Step 4: clicking Continue finishes sign-in
+    const continueBtn = container.querySelector<HTMLButtonElement>('button.btn-primary')!;
+    await fireEvent.click(continueBtn);
+    expect(onSignedIn).toHaveBeenCalledTimes(1);
   });
 });

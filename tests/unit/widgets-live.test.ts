@@ -56,7 +56,7 @@ describe('live source and section extraction', () => {
     vi.stubGlobal('fetch', fetch);
     const signal = new AbortController().signal;
     expect(await fetchLiveSource('LM/live/queue.md', signal)).toBe('# Queue');
-    expect(fetch).toHaveBeenCalledWith('/docs/LM/live/queue.md', { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal });
+    expect(fetch).toHaveBeenCalledWith('/docs/LM/live/queue.md', { credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { 'X-WebDoc-Background': '1' }, signal });
     fetch.mockResolvedValueOnce(response('secret', 403));
     await expect(fetchLiveSource('LM/private', signal)).rejects.toThrow('403');
   });

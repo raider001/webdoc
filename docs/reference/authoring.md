@@ -89,18 +89,22 @@ object restricts the document:
 
 ```json
 "access": {
-  "read":  ["staff"],
-  "write": ["release"],
-  "hidden": false,
-  "propagate": true,
-  "inherit": true
+  "read":       ["staff"],
+  "readUsers":  ["alex"],
+  "write":      ["release"],
+  "writeUsers": ["alex"],
+  "hidden":     false,
+  "propagate":  true,
+  "inherit":    true
 }
 ```
 
 | Key | Type | Meaning |
 | --- | ---- | ------- |
-| `read` | string[] | Groups that may open the page. Omit for unrestricted. An empty array locks it to administrators only. |
-| `write` | string[] | Groups that may modify it. Omit to fall back to the server's `writeGroups`. |
+| `read` | string[] | Groups that may open the page. Omit (along with `readUsers`) for unrestricted. An empty array with no `readUsers` locks it to administrators only. |
+| `readUsers` | string[] | Specific usernames that may open the page (unioned with `read` groups). |
+| `write` | string[] | Groups that may modify it (requires read access too). Omit (along with `writeUsers`) to fall back to the server's `writeGroups`. |
+| `writeUsers` | string[] | Specific usernames that may modify it (unioned with `write` groups; requires read access too). |
 | `hidden` | bool | When the reader is not allowed, make the page indistinguishable from one that does not exist rather than showing it locked. |
 | `propagate` | bool | Whether this rule is inherited by everything downstream of `next`. Default `true`. |
 | `inherit` | bool | Whether this page accepts a rule coming down `next` at it. Default `true`. |
@@ -116,9 +120,9 @@ for anyone allowed to see the section, and the server removes the whole region
 before sending the file to anyone who is not:
 
 ```markdown
-<!--access start {"read": ["ops"], "label": "Production runbook"}-->
+<!--access start {"read": ["ops"], "readUsers": ["alex"], "label": "Production runbook"}-->
 
-Content only the ops group is served.
+Content only the ops group or user alex is served.
 
 <!--access end-->
 ```

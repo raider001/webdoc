@@ -84,14 +84,14 @@
   display: grid; place-items: center; width: 100%; height: 100%;
   font-size: 12px; font-weight: 700; letter-spacing: .02em;
 }
-#accountBtn[hidden] { display: none; }
+#accountBtn[hidden], #adminBtn[hidden] { display: none; }
 
 /* ---- account + admin panels -------------------------------------------- */
 /* app/svelte/Modal.svelte (.modal-wide), AccountPanel.svelte (.auth-who,
    .auth-pw), AdminPanel.svelte (.admin-list) and UserRow.svelte (.admin-row and
    below). .auth-badge is shared by the account panel and the row. */
-.modal-wide { width: min(720px, 94vw); }
-.auth-panel-body { max-height: min(60vh, 560px); overflow: auto; padding-right: 4px; }
+.modal-wide { width: min(880px, 95vw); }
+.auth-panel-body { max-height: min(68vh, 620px); overflow: auto; padding-right: 4px; }
 .auth-who { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .auth-who-name { font-size: 16px; font-weight: 600; }
 .auth-who-id { color: var(--muted); font-size: 13px; font-family: ui-monospace, monospace; }
@@ -228,3 +228,110 @@
 }
 .access-note.is-locked { color: var(--text); }
 .access-readonly { opacity: .7; pointer-events: none; }
+
+/* ---- TOTP 2FA QR, recovery codes, and MCP API tokens ------------------- */
+.auth-qr-box {
+  display: flex; justify-content: center; padding: 12px;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+}
+.auth-qr-svg { width: 184px; height: 184px; display: block; border-radius: 4px; }
+.auth-secret-line { font-size: 12.5px; color: var(--muted); word-break: break-all; margin: 4px 0; }
+.auth-recovery-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px;
+  padding: 10px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--border);
+}
+.auth-recovery-code {
+  font-size: 12.5px; text-align: center; padding: 4px 6px;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+}
+.auth-scope-list { display: flex; flex-wrap: wrap; gap: 8px 12px; margin: 4px 0; }
+.auth-scope-item { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; cursor: pointer; }
+.auth-minted-box {
+  padding: 10px 12px; border-radius: 8px; background: var(--surface-2);
+  border: 1px solid var(--accent); margin: 6px 0;
+}
+.auth-minted-token {
+  display: block; font-size: 12px; word-break: break-all; user-select: all;
+  padding: 6px 8px; margin-top: 4px; background: var(--bg); border-radius: 6px;
+}
+.auth-token-list { display: grid; gap: 8px; margin-top: 8px; }
+.auth-token-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-2); font-size: 12.5px;
+}
+.auth-token-row.is-revoked { opacity: .55; }
+.auth-token-meta { min-width: 0; }
+
+/* ---- unified Admin Console (Documents, Permissions, Accounts, Trash) ---- */
+.admin-tabs {
+  display: flex; gap: 6px; border-bottom: 1px solid var(--border);
+  margin: 0 0 14px; padding-bottom: 8px; flex-wrap: wrap;
+}
+.admin-tab {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 12px; border-radius: 8px; border: 1px solid transparent;
+  background: transparent; color: var(--muted); font: inherit; font-size: 13px;
+  font-weight: 600; cursor: pointer;
+}
+.admin-tab:hover { color: var(--text); background: var(--surface-2); }
+.admin-tab.is-active {
+  color: var(--accent); background: var(--accent-soft); border-color: var(--border);
+}
+.admin-tab-count {
+  font-size: 11px; padding: 1px 6px; border-radius: 999px;
+  background: var(--surface); color: var(--muted); border: 1px solid var(--border);
+}
+.admin-toolbar {
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px;
+}
+.admin-search {
+  flex: 1 1 200px; min-width: 160px; height: 30px; padding: 0 10px;
+  border-radius: 8px; border: 1px solid var(--border); background: var(--bg);
+  color: var(--text); font: inherit; font-size: 13px;
+}
+.admin-filter-group { display: inline-flex; gap: 4px; }
+.admin-create-card {
+  padding: 12px 14px; margin-bottom: 12px; border-radius: 10px;
+  border: 1px solid var(--accent); background: var(--surface-2);
+}
+.admin-create-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px; margin-bottom: 10px;
+}
+.admin-doc-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap;
+}
+.admin-doc-meta { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.admin-doc-link {
+  background: none; border: 0; padding: 0; font: inherit; font-size: 14px;
+  font-weight: 600; color: var(--text); cursor: pointer; text-align: left;
+}
+.admin-doc-link:hover { color: var(--accent); text-decoration: underline; }
+.admin-doc-id { font-size: 12px; color: var(--muted); word-break: break-all; }
+.admin-doc-actions { display: inline-flex; gap: 6px; flex: none; }
+.admin-doc-badges {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.admin-acl-label {
+  font-size: 11px; font-weight: 600; text-transform: uppercase;
+  letter-spacing: .05em; color: var(--muted); margin-left: 4px;
+}
+.admin-user-chip {
+  display: inline-flex; align-items: center; padding: 1px 8px;
+  border-radius: 999px; font-size: 11.5px; font-family: ui-monospace, monospace;
+  background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+}
+.admin-perm-editor {
+  margin-top: 8px; padding: 12px; border-radius: 8px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  display: grid; gap: 10px;
+}
+.admin-preset-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.admin-perm-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px;
+}
+.admin-perm-col { display: flex; flex-direction: column; gap: 6px; }
+.admin-user-picks { display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.admin-hide-toggle { margin-top: 4px; }

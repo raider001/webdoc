@@ -21,10 +21,11 @@
     user: AdminUser;
     groups: GroupSpec[];
     onUpdate: (patch: Record<string, unknown>) => void;
+    onResetTotp?: () => void;
     onDelete: () => void;
   };
 
-  let { user, groups, onUpdate, onDelete }: Props = $props();
+  let { user, groups, onUpdate, onResetTotp, onDelete }: Props = $props();
 
   /**
    * Ticks this row has sent but the server has not confirmed yet, or null when
@@ -64,7 +65,8 @@
 <div class="admin-row" class:is-disabled={user.disabled}>
   <div class="admin-who">
     <span class="admin-name">{user.displayName || user.username}</span>
-    <span class="admin-id">@{user.username}</span>
+    <span class="admin-id">@{user.username}{#if user.email} · {user.email}{/if}</span>
+    {#if user.totpEnabled}<span class="auth-badge">2FA</span>{/if}
     {#if user.disabled}<span class="auth-badge is-warn">Disabled</span>{/if}
   </div>
   <div class="admin-groups">
@@ -89,6 +91,9 @@
       checked={!!user.disabled}
       onchange={ev => onUpdate({ disabled: ev.currentTarget.checked })}
     />Disabled</label>
+    {#if user.totpEnabled && onResetTotp}
+      <button class="btn btn-sm" onclick={() => { if (window.confirm('Reset 2FA for "' + user.username + '"?')) onResetTotp(); }}>Reset 2FA</button>
+    {/if}
     <button class="btn btn-danger btn-sm" onclick={confirmDelete}>Delete</button>
   </div>
 </div>

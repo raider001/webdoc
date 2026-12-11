@@ -35,6 +35,7 @@ import { app } from '../js/app-shell.js';
 import { registerMounted, resolveDocPaths } from '../js/reader.js';
 import { elem } from '../js/dom.js';
 import { announce } from '../js/announce.js';
+import { safeExternalUrl } from '../js/sanitize.js';
 import type { WidgetContext, WidgetEditorContext } from '../js/widgets.js';
 
 /** The slice of the library's API this facade uses (see its EMBEDDING.md). */
@@ -126,7 +127,10 @@ function addStyle() {
  * links that are safe to follow.
  */
 async function followLink(href: string, baseId: string): Promise<void> {
-  if (/^[a-z][a-z0-9+.-]*:/i.test(href)) { window.open(href, '_blank', 'noopener,noreferrer'); return; }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(href)) {
+    if (safeExternalUrl(href)) window.open(href, '_blank', 'noopener,noreferrer');
+    return;
+  }
   if (href.startsWith('#/')) { location.hash = href; return; }
   if (href.startsWith('#')) {
     const target = document.getElementById(decodeURIComponent(href.slice(1)));

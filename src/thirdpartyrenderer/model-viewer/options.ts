@@ -91,6 +91,13 @@ export function hexToLinearRgb(hex: string): [number, number, number] {
   return [srgbChannelToLinear(r), srgbChannelToLinear(g), srgbChannelToLinear(b)];
 }
 
+const HEX_COLOR_RE = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i;
+
+function safeCssHex(raw: string): string {
+  const s = raw.trim();
+  return HEX_COLOR_RE.test(s) ? s : '#5a6270';
+}
+
 function parseTeamSwatches(raw: unknown): TeamSwatch[] {
   if (!raw) return [];
   const list = raw === true
@@ -104,7 +111,7 @@ function parseTeamSwatches(raw: unknown): TeamSwatch[] {
       const isDef = item.toLowerCase() === 'default';
       out.push({
         name: isDef ? 'Default' : item,
-        cssColor: isDef ? '#5a6270' : item,
+        cssColor: isDef ? '#5a6270' : safeCssHex(item),
         linear: isDef ? [-1, 0, 0] : hexToLinearRgb(item),
       });
     } else if (item && typeof item === 'object') {
@@ -113,7 +120,7 @@ function parseTeamSwatches(raw: unknown): TeamSwatch[] {
       const isDef = color.toLowerCase() === 'default';
       out.push({
         name: String(obj.name || (isDef ? 'Default' : color)),
-        cssColor: isDef ? '#5a6270' : color,
+        cssColor: isDef ? '#5a6270' : safeCssHex(color),
         linear: isDef ? [-1, 0, 0] : hexToLinearRgb(color),
       });
     }

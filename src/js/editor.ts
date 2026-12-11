@@ -13,7 +13,9 @@
 // ---------------------------------------------------------------------------
 import { elem, append } from './dom.js';
 import { serializeDoc, newBlock, toMarkdownBlocks } from './editor/serialize.js';
-import { editable, listItem, attachInlineToolbar, setLinkDocs, setLinkSearch, setImageResolver, dismissInlineTools } from './editor/richtext.js';
+import { editable, listItem, attachInlineToolbar, setLinkDocs, setLinkSearch, setImageResolver, setImageUploader, hasPendingImageUploads, waitForPendingImageUploads, srcToBlob, dismissInlineTools } from './editor/richtext.js';
+import type { ImageUploadResult } from './editor/richtext.js';
+import { apiFetch } from './auth.js';
 import { tableEditor, requirementWidget, testCaseWidget, accessMarker } from './editor/widgets.js';
 import { metadataPanel } from './editor/panels.js';
 import { labeledInput, openBlockMenu } from './editor/ui.js';
@@ -128,8 +130,91 @@ export interface EditorOpts {
 
 export interface EditorElement extends HTMLDivElement { isDirty: () => boolean; isSaving: () => boolean; }
 export function openEditor(opts: EditorOpts): EditorElement {
+  async function uploadImage(blob: Blob, filename?: string): Promise<ImageUploadResult> {
+    const headers: Record<string, string> = {};
+    if (blob.type) headers['Content-Type'] = blob.type;
+    if (filename) headers['X-Filename'] = filename;
+    const res = await apiFetch('/api/images?doc=' + encodeURIComponent(opts.docId), {
+      method: 'POST',
+      headers,
+      body: blob,
+    });
+    const data = await res.json().catch(() => null) as { src?: string; url?: string; error?: string } | null;
+    if (!res.ok || !data?.src || !data?.url) {
+      throw new Error(data?.error || ('Image upload failed (' + res.status + ')'));
+    }
+    return { src: data.src, url: data.url };
+  }
+
+  /** Sweep any remaining data:image/ or blob: URLs inside blocks and upload them before save. */
+  function hasUnpersistedBlockImages(listBlocks: Block[]): boolean {
+    const inlinePattern = /<img\b[^>]*\bsrc\s*=\s*["']?\s*(?:data:image\/|blob:)/i;
+    for (const b of listBlocks) {
+      if (b.type === 'heading' || b.type === 'paragraph' || b.type === 'quote') {
+        if (inlinePattern.test(b.html || '')) return true;
+      } else if (b.type === 'list') {
+        if ((b.itemsHtml || []).some(h => inlinePattern.test(h || ''))) return true;
+      } else if (b.type === 'table') {
+        if (b.headers.some(h => inlinePattern.test(h || '')) || b.rows.some(r => r.some(h => inlinePattern.test(h || '')))) return true;
+      } else if (b.type === 'image') {
+        if (/^(?:data:image\/|blob:)/i.test((b.src || '').trim())) return true;
+      } else if (b.type === 'widget' && Array.isArray(b.blocks)) {
+        if (hasUnpersistedBlockImages(b.blocks)) return true;
+      }
+    }
+    return false;
+  }
+
+  async function persistBlockImages(listBlocks: Block[]): Promise<void> {
+    const uploadInlineHtml = async (html: string): Promise<string> => {
+      if (!/(?:data:image\/|blob:)/i.test(html)) return html;
+      const box = document.createElement('div');
+      box.innerHTML = html;
+      let changed = false;
+      for (const img of Array.from(box.querySelectorAll<HTMLImageElement>('img'))) {
+        if (img.getAttribute('data-mdsrc')) continue;
+        const src = (img.getAttribute('src') || '').trim();
+        if (!/^(?:data:image\/|blob:)/i.test(src)) continue;
+        const blob = await srcToBlob(src);
+        if (!blob) continue;
+        const uploaded = await uploadImage(blob);
+        img.setAttribute('data-mdsrc', uploaded.src);
+        img.setAttribute('src', uploaded.url);
+        img.removeAttribute('data-uploading');
+        changed = true;
+      }
+      return changed ? box.innerHTML : html;
+    };
+
+    for (const b of listBlocks) {
+      if (b.type === 'heading' || b.type === 'paragraph' || b.type === 'quote') {
+        b.html = await uploadInlineHtml(b.html);
+      } else if (b.type === 'list') {
+        const items = b.itemsHtml || [];
+        for (let i = 0; i < items.length; i++) items[i] = await uploadInlineHtml(items[i]);
+      } else if (b.type === 'table') {
+        for (let i = 0; i < b.headers.length; i++) b.headers[i] = await uploadInlineHtml(b.headers[i]);
+        for (const row of b.rows) {
+          for (let i = 0; i < row.length; i++) row[i] = await uploadInlineHtml(row[i]);
+        }
+      } else if (b.type === 'image') {
+        const src = (b.src || '').trim();
+        if (/^(?:data:image\/|blob:)/i.test(src)) {
+          const blob = await srcToBlob(src);
+          if (blob) {
+            const uploaded = await uploadImage(blob);
+            b.src = uploaded.src;
+          }
+        }
+      } else if (b.type === 'widget' && Array.isArray(b.blocks)) {
+        await persistBlockImages(b.blocks);
+      }
+    }
+  }
+
   setLinkDocs(opts.allDocs || []);   // static fallback; server-backed suggestions win (setLinkSearch)
   setImageResolver(src => resolveResourceUrl(opts.docId, src));   // inserted relative images show + round-trip
+  setImageUploader(uploadImage);
 
   const blocks: Block[] = structuredClone(opts.blocks);
   const meta = structuredClone(opts.meta);
@@ -155,7 +240,7 @@ export function openEditor(opts: EditorOpts): EditorElement {
       records.forEach(record => record.removedNodes.forEach(node => { if (node instanceof Element && !node.isConnected) cleanupFields(node); }));
       for (const handle of widgetEditors) if (!editor.contains(handle.element)) { handle.destroy(); widgetEditors.delete(handle); }
     } else if (wasConnected || records.some(record => [...record.removedNodes].some(node => node.contains(editor)))) {
-      destroyed = true; cleanupFields(editor); teardownWidgets(); closeBlockMenu(); dismissInlineTools(); observer.disconnect(); statusObserver.disconnect();
+      destroyed = true; setImageUploader(null); cleanupFields(editor); teardownWidgets(); closeBlockMenu(); dismissInlineTools(); observer.disconnect(); statusObserver.disconnect();
       document.removeEventListener('keydown', shortcut); window.removeEventListener('beforeunload', beforeUnload);
     }
   });
@@ -457,16 +542,18 @@ export function openEditor(opts: EditorOpts): EditorElement {
     if (!widgetsValid) { status.textContent = 'Check the highlighted widget settings.'; status.dataset.state = 'error'; return; }
     const invalid = canvas.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('input:invalid, textarea:invalid, select:invalid');
     if (invalid) { invalid.reportValidity(); status.textContent = 'Check the highlighted fields.'; status.dataset.state = 'error'; return; }
-    // pull inline HTML -> markdown for text blocks; other block types pass through.
-    // The MdSourceBlock return annotation pins each branch's literal `type` to the
-    // member it stands for; without it the object literals widen `type` to string
-    // and serializeDoc can no longer tell the block kinds apart.
-    const out = toMarkdownBlocks(blocks);
-    meta.title = meta.title || opts.meta.title || 'Untitled';
-    const submitted = snapshot();
     saving = true; saveButton.disabled = true; status.dataset.state = 'saving';
     status.textContent = 'Saving…';
     try {
+      if (hasPendingImageUploads()) await waitForPendingImageUploads();
+      if (hasUnpersistedBlockImages(blocks)) await persistBlockImages(blocks);
+      // pull inline HTML -> markdown for text blocks; other block types pass through.
+      // The MdSourceBlock return annotation pins each branch's literal `type` to the
+      // member it stands for; without it the object literals widen `type` to string
+      // and serializeDoc can no longer tell the block kinds apart.
+      const out = toMarkdownBlocks(blocks);
+      meta.title = meta.title || opts.meta.title || 'Untitled';
+      const submitted = snapshot();
       const ok = await opts.onSave(serializeDoc(meta, out), structuredClone(meta), status);
       if (ok === false) { status.dataset.state = 'error'; return; }
       history?.record(snapshot()); history?.markSaved(submitted); status.dataset.state = 'saved';

@@ -46,7 +46,7 @@ describe('table source formats', () => {
     const value = { kind: 'csv', src: 'Docs/jobs.csv' };
     const data = await reader.read(value, signal); expect(await reader.read(value, signal)).toBe(data);
     expect(fetch.mock.calls[0]).toEqual(['/api/data/file?src=Docs%2Fjobs.csv', expect.objectContaining({ credentials: 'same-origin', redirect: 'error', signal })]);
-    expect(fetch.mock.calls[1][1].headers).toEqual({ 'If-None-Match': '"csv1"' });
+    expect(fetch.mock.calls[1][1].headers).toEqual({ 'X-WebDoc-Background': '1', 'If-None-Match': '"csv1"' });
   });
 });
 

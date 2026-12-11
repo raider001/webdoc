@@ -10,6 +10,7 @@
 // graph/chrome-view.js); the one exception is the click on the minimap SURFACE,
 // because turning a point on it into a pan is transform maths, not chrome.
 import { DRAG_THRESHOLD, MINI_W, MINI_H } from './util.js';
+import { safeExternalUrl } from '../sanitize.js';
 
 import type { GraphContext } from '../graph.js';
 
@@ -121,7 +122,7 @@ export function wireInteractions(g: GraphContext): void {
       return;
     }
     if (!moved && downExtUrl) {
-      window.open(downExtUrl, '_blank', 'noopener'); // external link box -> new tab
+      if (safeExternalUrl(downExtUrl)) window.open(downExtUrl, '_blank', 'noopener,noreferrer');
     } else if (!moved && downNodeId) {
       const id = downNodeId;
       const now = Date.now();

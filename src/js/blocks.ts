@@ -158,7 +158,19 @@ function renderFallback(host: HTMLElement, lang: string, label: string, source: 
 }
 
 function fill(host: HTMLElement, node: Node | undefined): void {
-  if (node && node.nodeType) host.appendChild(node); // else: renderer filled host itself
+  if (node && node.nodeType) {
+    // Scrub detached node BEFORE inserting into the live DOM.
+    if (node instanceof HTMLElement) {
+      scrubRendered(node);
+    } else {
+      const stage = document.createElement('div');
+      stage.appendChild(node);
+      scrubRendered(stage);
+      while (stage.firstChild) host.appendChild(stage.firstChild);
+      return;
+    }
+    host.appendChild(node);
+  }
 }
 
 /**

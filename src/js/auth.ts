@@ -17,12 +17,44 @@ import { errorMessage } from './errors.js';
  * /api/auth/me. Enough to render a sign-in screen and a group legend; never
  * anything about an individual account.
  */
+export interface QrMatrix {
+  version: number;
+  size: number;
+  quiet: number;
+  dark: [number, number][];
+}
+
+export interface ApiTokenRecord {
+  id: string;
+  name: string;
+  owner: string;
+  scopes: string[];
+  projects: string[];
+  sources: string[];
+  pathPrefixes: string[];
+  createdAt: string;
+  createdBy: string;
+  expiresAt: string;
+  expired: boolean;
+  revoked: boolean;
+  lastUsedAt: string;
+}
+
+export interface TokensResponse {
+  tokens: ApiTokenRecord[];
+  allScopes: string[];
+  maxDays: number;
+  mcpEnabled: boolean;
+}
+
 export interface AuthPolicy {
   enabled: boolean;
   allowRegistration: boolean;
   requireApproval: boolean;
   /** unrestricted documents readable signed out */
   publicRead: boolean;
+  loginMode?: 'password' | 'email_otp' | 'both';
+  totp?: 'off' | 'optional' | 'admins' | 'required';
   passwordMinLength: number;
   groups: GroupSpec[];
   adminGroups: string[];
@@ -47,6 +79,8 @@ export interface GroupSpec {
 export interface CurrentUser {
   username: string;
   displayName: string;
+  email?: string;
+  totpEnabled?: boolean;
   groups: string[];
   admin: boolean;
   authenticated: boolean;
@@ -62,6 +96,10 @@ export interface CurrentUser {
 export interface PublicUser {
   username: string;
   displayName: string;
+  email?: string;
+  hasPassword?: boolean;
+  totpEnabled?: boolean;
+  recoveryCodesLeft?: number;
   groups: string[];
   admin: boolean;
   disabled: boolean;
@@ -87,6 +125,18 @@ export interface AuthReply {
   message?: string;
   /** a freshly minted token, on the calls that mint one */
   csrf?: string;
+  /** Step 2 TOTP verification required */
+  totpRequired?: boolean;
+  /** Step 2 mandatory first-time TOTP enrollment required */
+  totpEnrollRequired?: boolean;
+  challengeToken?: string;
+  secret?: string;
+  otpauthUri?: string;
+  qr?: QrMatrix;
+  recoveryCodes?: string[];
+  /** Newly created raw Bearer token (shown once) */
+  token?: string;
+  record?: ApiTokenRecord;
 }
 
 /**
@@ -103,6 +153,7 @@ export interface AuthMeResponse {
   canWrite?: boolean;
   canEditAccess?: boolean;
   needsBootstrap?: boolean;
+  mcpEnabled?: boolean;
 }
 
 /**
@@ -113,7 +164,11 @@ export interface AuthMeResponse {
 export interface DeclaredAccess {
   read?: string[];
   write?: string[];
+  readUsers?: string[];
+  writeUsers?: string[];
   hidden?: boolean;
+  adminsOnly?: boolean;
+  inherit?: boolean;
 }
 
 /**
@@ -126,7 +181,15 @@ export interface DocAccess {
   /** sections of this page withheld from this reader (>0 makes it read-only) */
   redactedSections: number;
   declared: DeclaredAccess | null;
-  effective: { read: string[] | null, write: string[] | null, hidden: boolean, explicit: boolean, inheritedFrom: string[] };
+  effective: {
+    read: string[] | null;
+    write: string[] | null;
+    readUsers?: string[] | null;
+    writeUsers?: string[] | null;
+    hidden: boolean;
+    explicit: boolean;
+    inheritedFrom: string[];
+  };
   canRead: boolean;
   canWrite: boolean;
   canEditAccess: boolean;
@@ -150,6 +213,7 @@ export interface AuthState {
   canEditAccess: boolean;
   /** no accounts exist yet; the first one is the admin */
   needsBootstrap: boolean;
+  mcpEnabled: boolean;
   policy: AuthPolicy;
 }
 export const auth: AuthState = {
@@ -160,8 +224,10 @@ export const auth: AuthState = {
   canWrite: true,          // the pre-accounts default: anyone may edit
   canEditAccess: true,
   needsBootstrap: false,
+  mcpEnabled: false,
   policy: {
     enabled: false, allowRegistration: false, requireApproval: false, publicRead: false,
+    loginMode: 'password', totp: 'optional',
     passwordMinLength: 10, groups: [], adminGroups: [],
   },
 };
@@ -197,10 +263,43 @@ function applyMe(body: AuthMeResponse) {
   auth.canWrite = body.canWrite !== false;
   auth.canEditAccess = !!body.canEditAccess;
   auth.needsBootstrap = !!body.needsBootstrap;
+  auth.mcpEnabled = !!body.mcpEnabled;
 }
 
 export async function signIn(username: string, password: string): Promise<AuthReply> {
   const r = await postAuth('/api/auth/login', { username: username, password: password });
+  if (r.ok && !r.totpRequired && !r.totpEnrollRequired) await loadAuth();
+  return r;
+}
+
+export async function requestOtp(email: string): Promise<AuthReply> {
+  return postAuth('/api/auth/otp/request', { email: email });
+}
+
+export async function verifyOtp(email: string, code: string): Promise<AuthReply> {
+  const r = await postAuth('/api/auth/otp/verify', { email: email, code: code });
+  if (r.ok && !r.totpRequired && !r.totpEnrollRequired) await loadAuth();
+  return r;
+}
+
+export async function verifyTotpChallenge(challengeToken: string, code: string): Promise<AuthReply> {
+  const r = await postAuth('/api/auth/totp/verify', { challengeToken: challengeToken, code: code });
+  if (r.ok) await loadAuth();
+  return r;
+}
+
+export async function setupTotp(): Promise<AuthReply> {
+  return postAuth('/api/auth/totp/setup', {});
+}
+
+export async function confirmTotp(secret: string, code: string): Promise<AuthReply> {
+  const r = await postAuth('/api/auth/totp/confirm', { secret: secret, code: code });
+  if (r.ok) await loadAuth();
+  return r;
+}
+
+export async function disableTotp(code: string): Promise<AuthReply> {
+  const r = await postAuth('/api/auth/totp/disable', { code: code });
   if (r.ok) await loadAuth();
   return r;
 }
@@ -266,7 +365,7 @@ export function apiFetch(url: string, opts?: Omit<RequestInit, 'headers'> & { he
   if (method !== 'GET' && method !== 'HEAD') {
     const headers = Object.assign({}, options.headers);
     options.headers = headers;
-    const token = auth.csrf || readCookie('wd_csrf');
+    const token = auth.csrf || readCookie('__Host-wd_csrf') || readCookie('wd_csrf');
     if (token) headers['X-WebDoc-CSRF'] = token;
   }
   return url.startsWith('/api/') ? projectFetch(url, options) : fetch(url, options);
@@ -432,4 +531,142 @@ export async function listUsers(): Promise<UsersResponse | null> {
  */
 export function adminUser(action: string, payload: Record<string, unknown>): Promise<AuthReply> {
   return postAuth('/api/auth/users/' + action, payload);
+}
+
+// ---- admin document & per-document permission management ------------------
+export interface AdminSourceSpec {
+  name: string;
+  component: string;
+  readOnly: boolean;
+}
+
+export interface AdminDocEffective {
+  read: string[] | null;
+  write: string[] | null;
+  readUsers: string[] | null;
+  writeUsers: string[] | null;
+  hidden: boolean;
+  explicit: boolean;
+  inheritedFrom: string[];
+}
+
+export interface AdminDocRecord {
+  id: string;
+  source: string;
+  rel: string;
+  title: string;
+  description: string;
+  size: number;
+  declared: DeclaredAccess | null;
+  effective: AdminDocEffective;
+}
+
+export interface AdminDocsResponse {
+  sources: AdminSourceSpec[];
+  groups: GroupSpec[];
+  users: PublicUser[];
+  docs: AdminDocRecord[];
+  readOnly: boolean;
+}
+
+export interface TrashItem {
+  trashId: string;
+  id: string;
+  source: string;
+  rel: string;
+  deletedAt: string;
+  deletedBy: string;
+}
+
+export async function listAdminDocs(): Promise<AdminDocsResponse | null> {
+  try {
+    const res = await projectFetch('/api/admin/docs', { cache: 'no-store', credentials: 'same-origin' });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (e) { return null; }
+}
+
+async function postAdminDoc(action: string, payload: Record<string, unknown>): Promise<AuthReply & { id?: string; trashId?: string }> {
+  try {
+    const res = await apiFetch('/api/admin/docs/' + action, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    let body: Partial<AuthReply & { id?: string; trashId?: string }> = {};
+    try { body = await res.json(); } catch (e) {}
+    return res.ok
+      ? Object.assign({ ok: true }, body)
+      : Object.assign({ ok: false, error: body.error || ('Request failed (' + res.status + ')') }, body);
+  } catch (e) {
+    return { ok: false, error: 'Could not reach the server. ' + (errorMessage(e) || '') };
+  }
+}
+
+export function createAdminDoc(payload: {
+  source: string;
+  path: string;
+  title?: string;
+  body?: string;
+  access?: DeclaredAccess | null;
+}): Promise<AuthReply & { id?: string }> {
+  return postAdminDoc('create', payload);
+}
+
+export function updateDocAccess(id: string, access: DeclaredAccess | null): Promise<AuthReply & { id?: string }> {
+  return postAdminDoc('access', { id, access });
+}
+
+export function deleteAdminDoc(id: string): Promise<AuthReply & { id?: string; trashId?: string }> {
+  return postAdminDoc('delete', { id });
+}
+
+export async function listTrash(source: string): Promise<TrashItem[]> {
+  try {
+    const res = await projectFetch('/api/trash/' + encodeURIComponent(source), { cache: 'no-store', credentials: 'same-origin' });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data.items) ? data.items : [];
+  } catch (e) { return []; }
+}
+
+export async function restoreTrash(source: string, trashId: string): Promise<AuthReply & { id?: string }> {
+  try {
+    const res = await apiFetch('/api/trash/' + encodeURIComponent(source) + '/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trashId }),
+    });
+    let body: Partial<AuthReply & { id?: string }> = {};
+    try { body = await res.json(); } catch (e) {}
+    return res.ok
+      ? Object.assign({ ok: true }, body)
+      : Object.assign({ ok: false, error: body.error || ('Request failed (' + res.status + ')') }, body);
+  } catch (e) {
+    return { ok: false, error: 'Could not reach the server. ' + (errorMessage(e) || '') };
+  }
+}
+
+// ---- scoped API / MCP tokens ----------------------------------------------
+export async function listTokens(): Promise<TokensResponse | null> {
+  try {
+    const res = await fetch('/api/auth/tokens', { cache: 'no-store', credentials: 'same-origin' });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (e) { return null; }
+}
+
+export async function createToken(payload: Record<string, unknown>): Promise<AuthReply> {
+  return postAuth('/api/auth/tokens', payload);
+}
+
+export async function revokeToken(tokenId: string): Promise<AuthReply> {
+  try {
+    const res = await apiFetch('/api/auth/tokens/' + encodeURIComponent(tokenId), { method: 'DELETE' });
+    let body: Partial<AuthReply> = {};
+    try { body = await res.json(); } catch (e) {}
+    return res.ok ? Object.assign({ ok: true }, body) : Object.assign({ ok: false, error: body.error || ('Request failed (' + res.status + ')') }, body);
+  } catch (e) {
+    return { ok: false, error: 'Could not reach the server. ' + (errorMessage(e) || '') };
+  }
 }

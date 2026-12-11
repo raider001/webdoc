@@ -32,7 +32,7 @@ mkdir -p "$DEST"
 # and webdoc_tables were added, and serve.py then failed on import.
 # bootstrap_admin.py is how the first administrator is created once accounts
 # are switched on; without it a release could enable auth but never sign in.
-cp "$HERE"/serve.py "$HERE"/webdoc_*.py "$HERE"/bootstrap_admin.py "$DEST"/
+cp "$HERE"/serve.py "$HERE"/webdoc_*.py "$HERE"/bootstrap_admin.py "$HERE"/manage_tokens.py "$DEST"/
 cp "$HERE"/config.json "$HERE"/LICENSE "$DEST"/ 2>/dev/null || true
 
 # The setup and configuration guide is the first thing a user should read.

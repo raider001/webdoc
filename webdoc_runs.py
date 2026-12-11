@@ -86,6 +86,17 @@ class Runs:
             if not isinstance(env,dict) or any(not isinstance(k,str) or not isinstance(v,str) for k,v in env.items()): raise ValueError('invalid runner environment')
             cwd=Path(spec['cwd']); output=Path(spec['output']); feed=self.feeds.get(src['name'])
             if not cwd.is_absolute() or not cwd.is_dir() or not output.is_absolute() or feed is None or not feed.resolve().is_relative_to(Path(src['path']).resolve()): raise ValueError('absolute cwd/output and local results required')
+            # Runner working directory and executable must never reside inside a writable document source.
+            writable_roots = [Path(s['path']).resolve() for s in sources if not s.get('readOnly')]
+            if any(cwd.resolve().is_relative_to(root) for root in writable_roots):
+                raise ValueError('runner cwd must be outside writable document sources')
+            for arg in cmd:
+                if os.path.isabs(arg):
+                    try:
+                        if any(Path(arg).resolve().is_relative_to(root) for root in writable_roots):
+                            raise ValueError('runner command paths must be outside writable document sources')
+                    except OSError:
+                        pass
             self.specs[src['name']]=dict(command=cmd[:],cases=set(ids),cwd=str(cwd),output=output,feed=feed,env=dict(env),timeout=timeout)
         self.lock=threading.RLock(); self.records=collections.OrderedDict(); self.pending=queue.Queue(64); self.worker=None
     def submit(self,source,ids,described,by='page'):
@@ -149,6 +160,8 @@ class Runs:
         except Exception as exc: problem=str(exc)
         finally:
             if tree: tree.close()
+            try: output.unlink(missing_ok=True)
+            except OSError: pass
         elapsed=round(time.monotonic()-began,6)
         for tid in rec['ids']:
             node=nodes.get(tid)

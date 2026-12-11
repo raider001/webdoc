@@ -1,4 +1,5 @@
 import { projectFetch } from './project.js';
+import { safeExternalUrl } from './sanitize.js';
 // graph-model.ts - the server-backed document graph MODEL: fetch it, reshape it,
 // cache it, invalidate it. No DOM, no canvas, no renderer.
 //
@@ -111,13 +112,14 @@ async function fetchGraphModel(signal: AbortSignal): Promise<GraphModel> {
     if (e[2] === 0) docs[t].assumes.push(docs[f].id);   // prereq [P,D,0]: D assumes P
     else docs[f].next.push(docs[t].id);                 // recnext [D,S,1]: D.next = S
   }
-  const externals = g.externals || [];
+  const rawExternals = g.externals || [];
+  const externals = rawExternals.filter(u => safeExternalUrl(u));
   const externalNodes = externals.map(u => ({ id: 'ext:' + u, url: u }));
   const traceEdges = (g.traces || []).filter(e => nodes[e[0]] && nodes[e[1]]).map(e => ({ from: nodes[e[0]][0], to: nodes[e[1]][0] }));
   const pageLinks: { from: string, to: string }[] = [];
   for (const e of g.pageLinks || []) {
     const f = e[0]; if (!nodes[f]) continue;
-    if (externals[e[2]]) pageLinks.push({ from: nodes[f][0], to: 'ext:' + externals[e[2]] });
+    if (rawExternals[e[2]] && safeExternalUrl(rawExternals[e[2]])) pageLinks.push({ from: nodes[f][0], to: 'ext:' + rawExternals[e[2]] });
     else if (nodes[e[1]]) pageLinks.push({ from: nodes[f][0], to: nodes[e[1]][0] });
   }
   return { docs: docs, traceEdges: traceEdges, pageLinks: pageLinks, externalNodes: externalNodes,

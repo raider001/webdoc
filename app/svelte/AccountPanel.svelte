@@ -1,28 +1,19 @@
 <!--
-  The "Your account" dialog: who you are, which access groups you hold, the way
-  into the admin screen, and the change-password form.
-
-  Everything drawn here is server-supplied and account-controlled - a display
-  name, a username, group labels, and the sentence the server returns when a
-  password change is refused. All of it goes through {expr} as text.
-
-  The dialog does NOT sign anybody out itself: it calls back into auth-ui.js,
-  because signing out is followed by a full page reload that must stay in the
-  vanilla shell. See auth-ui.js for why that reload cannot become a reactive
-  transition.
+  The "Your account" dialog: identity, access groups, TOTP 2FA setup/disable,
+  scoped API / MCP token management, password change (when password mode is on),
+  and the link into admin account management.
 -->
 <script lang="ts">
-  import { changePassword } from '/js/auth.js';
+  import {
+    changePassword, setupTotp, confirmTotp, disableTotp,
+    listTokens, createToken, revokeToken,
+  } from '/js/auth.js';
+  import type { QrMatrix, ApiTokenRecord } from '/js/auth.js';
   import { uniqueStrings } from '/js/lists.js';
   import { authView } from './stores/auth.svelte.js';
   import Modal from './Modal.svelte';
   import GroupChip from './GroupChip.svelte';
 
-  /**
-   * A type alias rather than an interface, deliberately: islands/auth.ts mounts
-   * this panel through a helper constrained to `Record<string, unknown>`, and only
-   * an object literal type gets the implicit index signature that satisfies.
-   */
   type Props = {
     onClose: () => void;
     onManage: () => void;
@@ -30,26 +21,57 @@
   };
 
   let { onClose, onManage, onSignOut }: Props = $props();
-
-  // Unique per instance: the panel and the create-user dialog can be on screen
-  // together, and both used to hard-code their input ids.
   const uid = $props.id();
 
-  // Read through the mirror so the panel follows a change made elsewhere - an
-  // administrator editing their own groups in the admin list, for instance.
-  // Flattened into plain locals because `user` is nullable and the markup is
-  // easier to read without a guard around every field.
   const user = $derived(authView.user);
   const displayName = $derived(user ? user.displayName : '');
   const username = $derived(user ? user.username : '');
+  const userEmail = $derived((user && user.email) || '');
   const isAdmin = $derived(!!(user && user.admin));
   const groups = $derived((user && user.groups) || []);
+  const totpEnabled = $derived(!!(user && user.totpEnabled));
+  const showPasswordForm = $derived(authView.loginMode !== 'email_otp');
+  const showTotpSection = $derived(authView.totp !== 'off');
 
+  // Password change state
   let current = $state('');
   let next = $state('');
   let busy = $state(false);
   let message = $state('');
   let messageKind: '' | 'is-error' | 'is-ok' = $state('');
+
+  // TOTP 2FA state
+  let totpSetupSecret = $state('');
+  let totpQr: QrMatrix | null = $state(null);
+  let totpCode = $state('');
+  let totpDisableCode = $state('');
+  let totpRecoveryCodes: string[] = $state([]);
+  let totpMsg = $state('');
+  let totpMsgKind: '' | 'is-error' | 'is-ok' = $state('');
+  let totpBusy = $state(false);
+
+  // Scoped MCP / API Tokens state
+  let tokens: ApiTokenRecord[] | null = $state(null);
+  let allScopes: string[] = $state(['docs:read', 'docs:write', 'images:write', 'docs:delete']);
+  let maxDays = $state(90);
+  let newTokenName = $state('');
+  let newTokenDays = $state(30);
+  let newTokenPrefixes = $state('');
+  let selectedScopes: string[] = $state(['docs:read']);
+  let mintedToken = $state('');
+  let tokenMsg = $state('');
+  let tokenMsgKind: '' | 'is-error' | 'is-ok' = $state('');
+  let tokenBusy = $state(false);
+
+  async function refreshTokens(): Promise<void> {
+    const res = await listTokens();
+    if (!res) { tokens = []; return; }
+    tokens = res.tokens;
+    allScopes = res.allScopes;
+    maxDays = res.maxDays || 90;
+  }
+
+  refreshTokens();
 
   async function onChange(ev: SubmitEvent): Promise<void> {
     ev.preventDefault();
@@ -60,41 +82,254 @@
     busy = false;
     messageKind = r.ok ? 'is-ok' : 'is-error';
     message = r.ok ? 'Password changed.' : (r.error || 'That did not work.');
-    // Only on success. Leaving a rejected attempt in the boxes is what lets
-    // someone fix a typo instead of retyping both fields.
     if (r.ok) { current = ''; next = ''; }
+  }
+
+  async function onStartTotp(): Promise<void> {
+    totpBusy = true;
+    totpMsg = '';
+    totpRecoveryCodes = [];
+    const r = await setupTotp();
+    totpBusy = false;
+    if (!r.ok) {
+      totpMsgKind = 'is-error';
+      totpMsg = r.error || 'Could not start 2FA setup.';
+      return;
+    }
+    totpSetupSecret = r.secret || '';
+    totpQr = r.qr || null;
+    totpCode = '';
+  }
+
+  async function onConfirmTotp(ev: SubmitEvent): Promise<void> {
+    ev.preventDefault();
+    totpBusy = true;
+    totpMsg = '';
+    const r = await confirmTotp(totpSetupSecret, totpCode.trim());
+    totpBusy = false;
+    if (!r.ok) {
+      totpMsgKind = 'is-error';
+      totpMsg = r.error || 'Code did not match.';
+      return;
+    }
+    totpSetupSecret = '';
+    totpQr = null;
+    totpCode = '';
+    totpRecoveryCodes = r.recoveryCodes || [];
+    totpMsgKind = 'is-ok';
+    totpMsg = 'Two-factor authentication enabled. Save your single-use recovery codes below.';
+  }
+
+  async function onDisableTotp(ev: SubmitEvent): Promise<void> {
+    ev.preventDefault();
+    totpBusy = true;
+    totpMsg = '';
+    const r = await disableTotp(totpDisableCode.trim());
+    totpBusy = false;
+    totpMsgKind = r.ok ? 'is-ok' : 'is-error';
+    totpMsg = r.ok ? 'Two-factor authentication disabled.' : (r.error || 'Could not disable 2FA.');
+    if (r.ok) totpDisableCode = '';
+  }
+
+  function toggleScope(scope: string, checked: boolean): void {
+    selectedScopes = checked
+      ? uniqueStrings([...selectedScopes, scope])
+      : selectedScopes.filter(s => s !== scope);
+  }
+
+  async function onCreateToken(ev: SubmitEvent): Promise<void> {
+    ev.preventDefault();
+    tokenBusy = true;
+    tokenMsg = '';
+    mintedToken = '';
+    const prefixes = newTokenPrefixes.split(',').map(s => s.trim()).filter(Boolean);
+    const r = await createToken({
+      name: newTokenName.trim(),
+      scopes: selectedScopes,
+      expiresDays: Number(newTokenDays) || 30,
+      ...(prefixes.length ? { pathPrefixes: prefixes } : {}),
+    });
+    tokenBusy = false;
+    if (!r.ok) {
+      tokenMsgKind = 'is-error';
+      tokenMsg = r.error || 'Could not create token.';
+      return;
+    }
+    mintedToken = r.token || '';
+    newTokenName = '';
+    newTokenPrefixes = '';
+    tokenMsgKind = 'is-ok';
+    tokenMsg = 'Token created. Copy it now — it will not be shown again.';
+    refreshTokens();
+  }
+
+  async function onRevokeToken(id: string): Promise<void> {
+    if (!window.confirm('Revoke API token ' + id + '? Any MCP client using it will immediately lose access.')) return;
+    const r = await revokeToken(id);
+    tokenMsgKind = r.ok ? 'is-ok' : 'is-error';
+    tokenMsg = r.ok ? 'Token revoked.' : (r.error || 'Could not revoke token.');
+    refreshTokens();
   }
 </script>
 
-<Modal title="Your account" {onClose}>
+<Modal title="Your account" wide {onClose}>
   {#snippet body()}
     <div class="auth-panel-body">
       <div class="auth-who">
         <div class="auth-who-name">{displayName}</div>
-        <div class="auth-who-id">@{username}</div>
+        <div class="auth-who-id">@{username}{#if userEmail} · {userEmail}{/if}</div>
         {#if isAdmin}<span class="auth-badge">Administrator</span>{/if}
+        {#if totpEnabled}<span class="auth-badge">2FA Active</span>{/if}
       </div>
       <p class="auth-label">Your access groups</p>
       <div class="group-chips">
         {#each uniqueStrings(groups) as group (group)}<GroupChip name={group} />{:else}<span class="auth-muted">No groups</span>{/each}
       </div>
-      {#if isAdmin}<button class="btn" onclick={onManage}>Manage accounts…</button>{/if}
+      {#if isAdmin}<button class="btn" type="button" onclick={onManage}>Open Admin Console…</button>{/if}
+
+      {#if showTotpSection}
+        <hr class="auth-rule" />
+        <p class="auth-label">Two-Factor Authentication (Authenticator App — TOTP)</p>
+        {#if !totpEnabled}
+          {#if !totpSetupSecret}
+            <p class="auth-hint">Protect your account with any free authenticator app (Aegis, Bitwarden, Apple Passwords, Google Authenticator).</p>
+            <div class="auth-actions">
+              <button class="btn" type="button" onclick={onStartTotp} disabled={totpBusy}>Set up 2FA</button>
+            </div>
+          {:else}
+            {#if totpQr}
+              <div class="auth-qr-box">
+                <svg
+                  class="auth-qr-svg"
+                  viewBox="{-totpQr.quiet} {-totpQr.quiet} {totpQr.size + totpQr.quiet * 2} {totpQr.size + totpQr.quiet * 2}"
+                  shape-rendering="crispEdges"
+                  role="img"
+                  aria-label="2FA QR code"
+                >
+                  <rect x={-totpQr.quiet} y={-totpQr.quiet} width={totpQr.size + totpQr.quiet * 2} height={totpQr.size + totpQr.quiet * 2} fill="#ffffff" />
+                  {#each totpQr.dark as pt, idx (idx)}
+                    <rect x={pt[0]} y={pt[1]} width="1" height="1" fill="#000000" />
+                  {/each}
+                </svg>
+              </div>
+            {/if}
+            <p class="auth-secret-line">Manual key: <code>{totpSetupSecret}</code></p>
+            <form class="auth-pw" onsubmit={onConfirmTotp}>
+              <div class="modal-field">
+                <label for="{uid}-totp-confirm">Enter 6-digit code to verify</label>
+                <input type="text" id="{uid}-totp-confirm" inputmode="numeric" autocomplete="one-time-code" required bind:value={totpCode} />
+              </div>
+              <div class="auth-actions">
+                <button class="btn btn-primary" type="submit" disabled={totpBusy}>Enable 2FA</button>
+                <button class="btn" type="button" onclick={() => { totpSetupSecret = ''; totpQr = null; }}>Cancel</button>
+              </div>
+            </form>
+          {/if}
+        {:else}
+          <p class="auth-hint">2FA is active on your account.</p>
+          <form class="auth-pw" onsubmit={onDisableTotp}>
+            <div class="modal-field">
+              <label for="{uid}-totp-disable">Current 6-digit or recovery code</label>
+              <input type="text" id="{uid}-totp-disable" autocomplete="one-time-code" bind:value={totpDisableCode} />
+            </div>
+            <div class="auth-actions">
+              <button class="btn btn-danger btn-sm" type="submit" disabled={totpBusy}>Disable 2FA</button>
+            </div>
+          </form>
+        {/if}
+        {#if totpRecoveryCodes.length}
+          <div class="auth-recovery-grid">
+            {#each totpRecoveryCodes as code (code)}
+              <code class="auth-recovery-code">{code}</code>
+            {/each}
+          </div>
+        {/if}
+        {#if totpMsg}
+          <p class="auth-status" class:is-error={totpMsgKind === 'is-error'} class:is-ok={totpMsgKind === 'is-ok'}>{totpMsg}</p>
+        {/if}
+      {/if}
+
       <hr class="auth-rule" />
-      <p class="auth-label">Password</p>
-      <form class="auth-pw" onsubmit={onChange}>
+      <p class="auth-label">API / MCP Tokens</p>
+      <p class="auth-hint">Scoped Bearer tokens for AI / MCP clients (`POST /mcp`). Tokens inherit your live permissions and expire automatically.</p>
+      <form class="auth-pw" onsubmit={onCreateToken}>
         <div class="modal-field">
-          <label for="{uid}-current">Current password</label>
-          <input type="password" id="{uid}-current" autocomplete="current-password" bind:value={current} />
+          <label for="{uid}-tok-name">Token label</label>
+          <input type="text" id="{uid}-tok-name" placeholder="e.g. Claude Desktop" required bind:value={newTokenName} />
         </div>
         <div class="modal-field">
-          <label for="{uid}-next">New password</label>
-          <input type="password" id="{uid}-next" autocomplete="new-password" bind:value={next} />
+          <label for="{uid}-tok-days">Expires in (days, max {maxDays})</label>
+          <input type="number" id="{uid}-tok-days" min="1" max={maxDays} bind:value={newTokenDays} />
+        </div>
+        <div class="modal-field">
+          <label for="{uid}-tok-pre">Optional path prefixes (comma-separated, e.g. Docs/engineering)</label>
+          <input type="text" id="{uid}-tok-pre" placeholder="Leave blank for all accessible docs" bind:value={newTokenPrefixes} />
+        </div>
+        <div class="auth-scope-list">
+          {#each allScopes as scope (scope)}
+            <label class="auth-scope-item">
+              <input
+                type="checkbox"
+                checked={selectedScopes.includes(scope)}
+                onchange={ev => toggleScope(scope, ev.currentTarget.checked)}
+              />
+              <code>{scope}</code>
+            </label>
+          {/each}
         </div>
         <div class="auth-actions">
-          <button class="btn" type="submit" disabled={busy}>Change password</button>
+          <button class="btn" type="submit" disabled={tokenBusy}>Create token</button>
         </div>
       </form>
-      <p class="auth-status" class:is-error={messageKind === 'is-error'} class:is-ok={messageKind === 'is-ok'}>{message}</p>
+      {#if mintedToken}
+        <div class="auth-minted-box">
+          <p class="auth-label">Copy your new Bearer token now:</p>
+          <code class="auth-minted-token">{mintedToken}</code>
+        </div>
+      {/if}
+      {#if tokenMsg}
+        <p class="auth-status" class:is-error={tokenMsgKind === 'is-error'} class:is-ok={tokenMsgKind === 'is-ok'}>{tokenMsg}</p>
+      {/if}
+      {#if tokens && tokens.length}
+        <div class="auth-token-list">
+          {#each tokens as tok (tok.id)}
+            <div class="auth-token-row" class:is-revoked={tok.revoked || tok.expired}>
+              <div class="auth-token-meta">
+                <strong>{tok.name}</strong> <code>{tok.id}</code>
+                {#if isAdmin && tok.owner !== username}<span class="auth-muted">(@{tok.owner})</span>{/if}
+                <div class="auth-muted">
+                  Scopes: {tok.scopes.join(', ')} · Expires: {tok.expiresAt.slice(0, 10)}
+                  {#if tok.pathPrefixes.length} · Prefixes: {tok.pathPrefixes.join(', ')}{/if}
+                </div>
+              </div>
+              {#if !tok.revoked && !tok.expired}
+                <button class="btn btn-danger btn-sm" type="button" onclick={() => onRevokeToken(tok.id)}>Revoke</button>
+              {:else}
+                <span class="auth-badge is-warn">{tok.revoked ? 'Revoked' : 'Expired'}</span>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      {#if showPasswordForm}
+        <hr class="auth-rule" />
+        <p class="auth-label">Password</p>
+        <form class="auth-pw" onsubmit={onChange}>
+          <div class="modal-field">
+            <label for="{uid}-current">Current password</label>
+            <input type="password" id="{uid}-current" autocomplete="current-password" bind:value={current} />
+          </div>
+          <div class="modal-field">
+            <label for="{uid}-next">New password</label>
+            <input type="password" id="{uid}-next" autocomplete="new-password" bind:value={next} />
+          </div>
+          <div class="auth-actions">
+            <button class="btn" type="submit" disabled={busy}>Change password</button>
+          </div>
+        </form>
+        <p class="auth-status" class:is-error={messageKind === 'is-error'} class:is-ok={messageKind === 'is-ok'}>{message}</p>
+      {/if}
     </div>
   {/snippet}
   {#snippet bar()}

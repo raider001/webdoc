@@ -283,6 +283,13 @@ the accounts panel cannot silently create a group nothing grants.
 | Field | Type | Default | Meaning |
 | ----- | ---- | ------- | ------- |
 | `usersFile` | string | `.webdoc-auth/users.json` | The account file, relative to the project root. The server refuses to start if it sits inside a served source folder. Keep it out of version control. |
+| `tokensFile` | string | `.webdoc-auth/tokens.json` | Scoped Bearer API/MCP tokens store (hashes only). Kept outside served sources. |
+| `auditFile` | string | `.webdoc-auth/audit.jsonl` | Append-only JSONL security audit log (auth events, admin doc/ACL changes, deletes, restores, token events). |
+| `auditLog` | bool | `true` | Enable JSONL security audit logging. |
+| `loginMode` | string | `"password"` | Sign-in method: `"password"`, `"email_otp"` (passwordless one-time email codes), or `"both"`. |
+| `totp` | string | `"off"` | TOTP 2FA policy: `"off"`, `"admins"` (mandatory for administrators), or `"all"`. Set `WEBDOC_AUTH_KEY` in the environment to encrypt TOTP secrets at rest. |
+| `totpIssuer` | string | `siteTitle` | Issuer label shown in authenticator apps during TOTP QR enrollment. |
+| `smtp` | object | — | Outbound mail settings for `email_otp` (`host`, `port`, `tls`, `username`, `passwordEnv`, `from`, or `sink: "console"` for local testing). |
 | `sessionIdleMinutes` | int | `480` | Idle timeout. |
 | `sessionMaxHours` | int | `720` | Absolute session lifetime. |
 | `passwordMinLength` | int | `10` | Minimum password length (never below 8). |
@@ -375,7 +382,16 @@ It also accepts two writes, so the app can save without a separate backend:
 - `PUT /docs/<source>/<path>.md` with a raw Markdown body writes a document —
   this is how the in-app WYSIWYG editor saves. Only `.md` paths are accepted
   (anything else returns `400`); it returns `201` when it creates a new file and
-  `200` when it overwrites an existing one.
+  `200` when it overwrites an existing one. Overwrites save a previous-revision
+  snapshot under `.webdoc-history/`, and `DELETE` soft-deletes into
+  `.webdoc-trash/`.
+- **Admin Console & Trash APIs** (when `auth.enabled` is true, administrators
+  only, CSRF-protected): `GET /api/admin/docs` lists all indexed documents with
+  declared and effective group/user ACLs; `POST /api/admin/docs/create`,
+  `POST /api/admin/docs/access`, and `POST /api/admin/docs/delete` create
+  documents, update per-document group/user permissions atomically without
+  altering the body, and soft-delete documents; `GET /api/trash/<source>` and
+  `POST /api/trash/<source>/restore` list and restore soft-deleted documents.
 
 To let the library scale to tens of thousands of documents, the server also builds
 a lightweight **SQLite index** of each document's metadata, headings, in-body

@@ -19,7 +19,10 @@ export class LiveFetchError extends Error {
 }
 
 export async function fetchLiveSource(id: string, signal: AbortSignal): Promise<string> {
-  const response = await fetch(liveSourceUrl(id), { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal });
+  const response = await fetch(liveSourceUrl(id), {
+    credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
+    headers: { 'X-WebDoc-Background': '1' },
+  });
   if (!response.ok) throw new LiveFetchError(response.status);
   return response.text();
 }

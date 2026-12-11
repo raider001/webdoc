@@ -31,6 +31,8 @@ hand-written browser code rather than on a library.
 | 10 | Require separate rights to change a document's access rule. | sys_8 |
 | 11 | Decide every access question on the server, never in the browser. | sys_8 |
 | 12 | Show each document's access groups visually on the map. | sys_8, sys_4 |
+| 13 | Restrict read and modify access to a document or section by individual username (`readUsers` / `writeUsers`), propagated along Recommended next. | sys_8 |
+| 14 | Provide an administrator-only Admin Console to create and soft-delete documents, manage per-document group and user permissions, manage accounts, and restore trashed documents. | sys_8 |
 <!--meta end {"requirement-group":"acc"}-->
 
 ## Notes on two of these

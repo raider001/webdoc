@@ -50,10 +50,12 @@ Stop the server and run this explicit local command from the application folder:
 python -B bootstrap_admin.py --config config.json --username admin
 ```
 
-Enter and confirm the password at the prompts, then restart the server and sign
-in. The command refuses if an administrator already exists. HTTP registration
-never grants administrator status, including the first registration; approval
-and non-administrator default groups apply to every registrant.
+For passwordless email-OTP deployments (`"loginMode": "email_otp"`), pass
+`--email you@example.com --passwordless` instead. Enter and confirm the password
+at the prompts (when using passwords), then restart the server and sign in. The
+command refuses if an administrator already exists. HTTP registration never
+grants administrator status, including the first registration; approval and
+non-administrator default groups apply to every registrant.
 
 ## 3. Close registration, or gate it
 
@@ -65,20 +67,32 @@ account — reasonable behind a VPN, not on the open internet. Two alternatives:
 - `"requireApproval": true` — people may register, but the account is created
   disabled and cannot sign in until an administrator enables it.
 
-## 4. Add people and put them in groups
+## 4. Manage documents, permissions, accounts and trash
 
-Click the account button in the header (it shows your initials), then **Manage
-accounts…**. Each row is one person: tick the groups they belong to, and use the
-two switches on the right for **Administrator** and **Disabled**. **Add an
-account…** creates one directly, which is how you add people with registration
-closed.
+Click the **Admin** button in the header (or click your account initials and
+choose **Admin Console…**). The console has three tabs:
 
-Changes take effect immediately, not at the next sign-in: altering someone's
-groups, disabling them or resetting their password ends every session they have
-open.
+- **Documents & Permissions:** Click **+ New document** to create a Markdown
+  page in any writable source with initial group or per-user access rules, or
+  click **Permissions** on any existing document to assign **Read** and
+  **Write** groups, grant individual users (`readUsers` / `writeUsers`), toggle
+  **Admins only**, or tick **Hide completely**. Permission updates preserve the
+  document body and record a revision snapshot automatically. You can also
+  soft-delete documents into Trash from the same list.
+- **Accounts:** Each row is one person: tick the groups they belong to, and use
+  the switches on the right for **Administrator** and **Disabled**, or reset
+  passwords and TOTP 2FA. **Add an account…** creates one directly, which is how
+  you add people with registration closed.
+- **Trash:** View soft-deleted documents per source and restore any document
+  back to its original location.
 
-Two things the panel will not let you do, because both are one-way doors: demote
-or disable the last administrator, and delete the account you are signed in as.
+Account changes take effect immediately, not at the next sign-in: altering
+someone's groups, disabling them or resetting their password ends every session
+they have open.
+
+Two things the console will not let you do, because both are one-way doors:
+demote or disable the last administrator, and delete the account you are signed
+in as.
 
 ## 5. Change your own password
 
@@ -88,8 +102,10 @@ every other session and keeps the tab you are in signed in.
 
 ## 6. Lock something down
 
-Open the page that starts the chapter, click **Edit**, and use **Who can read
-this** in the metadata panel on the right. Tick a group and save.
+You can manage permissions from **Admin → Documents & Permissions** (supporting
+both groups and individual users across the whole library), or directly while
+editing a page: open the page that starts the chapter, click **Edit**, and use
+**Who can read this** in the metadata panel on the right. Tick a group and save.
 
 That is the whole gesture — everything the page recommends *next* inherits the
 rule, recursively. The panel tells you which state you are in: its own rule,
@@ -112,11 +128,18 @@ the moment it is reachable from elsewhere:
 - **Serve it over HTTPS and set `"cookieSecure": true`.** Over plain HTTP the
   password and the session cookie travel in the clear. The server warns about
   this at start-up when it is bound to anything but loopback.
-- **Behind a reverse proxy, set `"trustedProxies": ["<proxy address>"]`.**
-  Without it every request appears to come from the proxy, so the per-address
-  login rate limiter treats all your readers as one client. The header is
-  ignored unless the peer is on that list, deliberately: believing it from
-  anyone would let a caller forge a new identity for every guess.
+- **Behind a reverse proxy, set `"trustedProxies": ["<proxy address>"]` and
+  allow enough asset burst capacity.** Without `trustedProxies`, every request
+  appears to come from the proxy, so the per-address login rate limiter treats
+  all your readers as one client. When adding Nginx rate limits in front of
+  WebDocs, keep `/api/auth/` strict (e.g. `10r/m`) while giving the app shell
+  generous burst headroom (`rate=60r/s`, `burst=200 nodelay`) — WebDocs loads
+  its native ES modules in parallel on cold page loads. See
+  `deploy/nginx.conf.example`.
+- **Set `WEBDOC_AUTH_KEY` when using TOTP 2FA (`"totp": "admins"` or `"all"`).**
+  Providing a 32-byte random secret in the server environment encrypts stored
+  TOTP secrets at rest inside `users.json`. Enrollment QR codes are rendered
+  locally in the browser with no third-party QR service.
 
 Also keep the account file out of your repository. It defaults to
 `.webdoc-auth/users.json`, and the server refuses to start if that folder sits

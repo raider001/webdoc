@@ -3,6 +3,8 @@ import { render } from '@testing-library/svelte';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { scrubRendered } from '/js/blocks.js';
+import { safeExternalUrl } from '/js/sanitize.js';
+import { normalizeViewerOptions } from '../../src/thirdpartyrenderer/model-viewer/options.js';
 import { setReadOnly } from '/js/policy.js';
 import { startRun } from '/js/automated-runs.js';
 import { connectAutomated, disconnectAutomated, rememberAutoUrl, saveManual } from '/js/coverage.js';
@@ -21,7 +23,7 @@ describe('browser audit replays 154', () => {
     const styles = document.createElement('style');
     styles.textContent = ['app', 'editor', 'auth'].map(name => readFileSync(`app/css/${name}.css`, 'utf8')).join('\n');
     document.head.append(styles);
-    const controls = ['editBtn', 'deleteBtn', 'newDocBtn', 'accountBtn'].map(id => shell.getElementById(id)!);
+    const controls = ['editBtn', 'deleteBtn', 'newDocBtn', 'adminBtn', 'accountBtn'].map(id => shell.getElementById(id)!);
     document.body.append(...controls);
     try {
       for (const control of controls) {
@@ -111,5 +113,33 @@ describe('browser audit replays 154', () => {
     expect(entry).not.toMatch(/^import .*automated-runs/m);
     expect(entry).not.toContain('Record manual result');
     expect(readFileSync('app/index.html','utf8')).not.toMatch(/\sstyle=/i);
+  });
+
+  it('safeExternalUrl allows only http/https/mailto and blocks script/data/file schemes', () => {
+    expect(safeExternalUrl('https://docs.example.com/path?a=1')).toBe(true);
+    expect(safeExternalUrl('http://example.com')).toBe(true);
+    expect(safeExternalUrl('mailto:team@example.com')).toBe(true);
+    expect(safeExternalUrl('javascript:alert(1)')).toBe(false);
+    expect(safeExternalUrl('  JaVaScRiPt:alert(1)')).toBe(false);
+    expect(safeExternalUrl('data:text/html,<script>alert(1)</script>')).toBe(false);
+    expect(safeExternalUrl('file:///etc/passwd')).toBe(false);
+    expect(safeExternalUrl('')).toBe(false);
+  });
+
+  it('model-viewer teamColors rejects CSS injection values and retains valid hex', () => {
+    const cfg = normalizeViewerOptions(
+      {
+        src: '/docs/Docs/unit.glb',
+        teamColors: [
+          { name: 'Valid', color: '#3878d8' },
+          { name: 'Injected', color: 'red; background-image: url(https://evil.example/x)' },
+          'expression(alert(1))',
+        ],
+      },
+      'Docs/overview',
+    );
+    expect(cfg.teamSwatches[0].cssColor).toBe('#3878d8');
+    expect(cfg.teamSwatches[1].cssColor).toBe('#5a6270');
+    expect(cfg.teamSwatches[2].cssColor).toBe('#5a6270');
   });
 });

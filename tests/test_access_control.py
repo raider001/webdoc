@@ -599,10 +599,12 @@ class TestLockedAndHidden:
 # --------------------------------------------------------------------------- #
 class TestSearch:
     def test_locked_page_yields_no_snippet(self, accounts):
-        hits = accounts["plain"].get("/api/index/search?q=keyword_intro").json()["results"]
-        assert hits and hits[0]["id"] == "Lib/chapter/intro"
-        assert hits[0]["snippet"] == ""
-        assert hits[0]["locked"] is True
+        # Body-only terms inside a LOCKED document must NEVER match (no boolean oracle).
+        body_hits = accounts["plain"].get("/api/index/search?q=keyword_intro").json()["results"]
+        assert body_hits == []
+        # Searching its visible title still returns the locked stub with an empty snippet.
+        hits = accounts["plain"].get("/api/index/search?q=Intro").json()["results"]
+        assert any(h["id"] == "Lib/chapter/intro" and h["snippet"] == "" and h["locked"] is True for h in hits)
 
     def test_restricted_section_text_is_not_searchable(self, accounts):
         """Section prose is kept out of the index entirely, for everybody - an FTS

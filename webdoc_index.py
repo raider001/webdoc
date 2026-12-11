@@ -28,7 +28,7 @@ from fnmatch import fnmatchcase
 
 import webdoc_access
 
-SCHEMA_VERSION = 11  # rebuild once: preserve missing authored test names for run validation
+SCHEMA_VERSION = 12  # rebuild once: add readUsers/writeUsers per-user document ACL columns
 
 # ---- extraction regexes (ported from the client) ---------------------------
 META_RE = re.compile(r'^﻿?\s*<!--\s*meta\b(?!\s+(?:start|end)\b)(.*?)-->\s*', re.I | re.S)
@@ -411,9 +411,11 @@ def _spec_row(spec):
     """A normalised access spec as JSON-safe plain types (tuples -> lists)."""
     if not spec:
         return None
-    return {'read': list(spec['read']) if spec['read'] is not None else None,
-            'write': list(spec['write']) if spec['write'] is not None else None,
-            'hidden': bool(spec['hidden']), 'propagate': bool(spec.get('propagate', True)),
+    return {'read': list(spec['read']) if spec.get('read') is not None else None,
+            'write': list(spec['write']) if spec.get('write') is not None else None,
+            'readUsers': list(spec['readUsers']) if spec.get('readUsers') is not None else None,
+            'writeUsers': list(spec['writeUsers']) if spec.get('writeUsers') is not None else None,
+            'hidden': bool(spec.get('hidden')), 'propagate': bool(spec.get('propagate', True)),
             'inherit': bool(spec.get('inherit', True))}
 
 
@@ -423,6 +425,8 @@ def _row_spec(raw):
         return None
     return {'read': tuple(raw['read']) if raw.get('read') is not None else None,
             'write': tuple(raw['write']) if raw.get('write') is not None else None,
+            'readUsers': tuple(raw['readUsers']) if raw.get('readUsers') is not None else None,
+            'writeUsers': tuple(raw['writeUsers']) if raw.get('writeUsers') is not None else None,
             'hidden': bool(raw.get('hidden')), 'propagate': bool(raw.get('propagate', True)),
             'inherit': bool(raw.get('inherit', True)), 'label': '', 'malformed': False}
 
@@ -570,6 +574,7 @@ class Index:
                   doc_id TEXT PRIMARY KEY, spec_json TEXT, groups_json TEXT);
                 CREATE TABLE doc_access_eff(
                   doc_id TEXT PRIMARY KEY, read_json TEXT, write_json TEXT,
+                  read_users_json TEXT, write_users_json TEXT,
                   hidden INTEGER NOT NULL DEFAULT 0, explicit INTEGER NOT NULL DEFAULT 0,
                   inherited_json TEXT);
                 -- Which documents REFERENCE each non-document file (an image, a
@@ -583,12 +588,13 @@ class Index:
             c.commit()
 
     # -- parsing one file --
-    def _parse(self, doc_id, component, text):
+    def _parse(self, doc_id, component, text, raise_on_busy=False):
         from webdoc_parse_worker import bounded_parse
-        return bounded_parse(doc_id, component, text)
+        return bounded_parse(doc_id, component, text, raise_on_busy=raise_on_busy)
 
-    def _write_doc(self, c, doc_id, source, rel, component, text, mtime_ns, size):
-        self._write_parsed(c, doc_id, source, rel, component, self._parse(doc_id, component, text), mtime_ns, size)
+    def _write_doc(self, c, doc_id, source, rel, component, text, mtime_ns, size, raise_on_busy=False):
+        self._write_parsed(c, doc_id, source, rel, component,
+                           self._parse(doc_id, component, text, raise_on_busy=raise_on_busy), mtime_ns, size)
 
     # Write an ALREADY-parsed doc (parsing is done off-thread during a bulk build).
     def _write_parsed(self, c, doc_id, source, rel, component, p, mtime_ns, size):
@@ -597,16 +603,28 @@ class Index:
             c.execute('DELETE FROM %s WHERE %s=?' % (tbl, col), (doc_id,))
         old_reqs = [r['id'] for r in c.execute('SELECT id FROM requirement WHERE doc_id=?', (doc_id,))]
         old_tests = [r['id'] for r in c.execute('SELECT id FROM test WHERE doc_id=?', (doc_id,))]
-        # Raw trace/verifies rows are keyed by requirement/test id, NOT by document,
-        # so also clear the ids this document is ABOUT to define. One of them may
-        # still belong to another document: a requirement that moved between files
-        # is indexed from its new file before the old file's rows are dropped. The
-        # INSERT OR REPLACE below takes the row over, and from then on nothing
-        # would delete the previous owner's references - that document no longer
-        # owns the id - so they would be resolved alongside the new ones for good.
-        for rid in dict.fromkeys(old_reqs + [r['id'] for r in p['requirements']]):
+        # Guard against cross-document requirement/test ownership hijack: an
+        # unrestricted document may never silently take over an ID currently
+        # owned by a restricted document.
+        incoming_restricted = bool(p.get('access'))
+        restricted_docs = {r['doc_id'] for r in c.execute('SELECT doc_id FROM doc_access_eff')} | {
+            r['doc_id'] for r in c.execute('SELECT doc_id FROM doc_access WHERE spec_json IS NOT NULL AND spec_json != "null"')
+        }
+        allowed_reqs = []
+        for r in p['requirements']:
+            prev = c.execute('SELECT doc_id FROM requirement WHERE id=?', (r['id'],)).fetchone()
+            if prev and prev['doc_id'] != doc_id and prev['doc_id'] in restricted_docs and not incoming_restricted:
+                continue
+            allowed_reqs.append(r)
+        allowed_tests = []
+        for t in p['tests']:
+            prev = c.execute('SELECT doc_id FROM test WHERE id=?', (t['id'],)).fetchone()
+            if prev and prev['doc_id'] != doc_id and prev['doc_id'] in restricted_docs and not incoming_restricted:
+                continue
+            allowed_tests.append(t)
+        for rid in dict.fromkeys(old_reqs + [r['id'] for r in allowed_reqs]):
             c.execute('DELETE FROM req_trace_to WHERE req_id=?', (rid,))
-        for tid in dict.fromkeys(old_tests + [t['id'] for t in p['tests']]):
+        for tid in dict.fromkeys(old_tests + [t['id'] for t in allowed_tests]):
             c.execute('DELETE FROM test_verifies WHERE test_id=?', (tid,))
         c.execute('DELETE FROM requirement WHERE doc_id=?', (doc_id,))
         c.execute('DELETE FROM test WHERE doc_id=?', (doc_id,))
@@ -639,12 +657,12 @@ class Index:
         if p.get('access') or p.get('access_groups'):
             c.execute('INSERT INTO doc_access(doc_id,spec_json,groups_json) VALUES(?,?,?)',
                       (doc_id, json.dumps(_spec_row(p.get('access'))), json.dumps(list(p.get('access_groups') or []))))
-        for i, r in enumerate(p['requirements']):
+        for i, r in enumerate(allowed_reqs):
             c.execute('INSERT OR REPLACE INTO requirement(id,doc_id,component,grp,no,description,block_ord) VALUES(?,?,?,?,?,?,?)',
                       (r['id'], doc_id, r['component'], r['group'], r['no'], r['description'], i))
             for j, raw in enumerate(r['trace_to']):
                 c.execute('INSERT INTO req_trace_to(req_id,raw,ord) VALUES(?,?,?)', (r['id'], raw, j))
-        for i, t in enumerate(p['tests']):
+        for i, t in enumerate(allowed_tests):
             c.execute('INSERT OR REPLACE INTO test(id,doc_id,component,key,name,steps_json,block_ord) VALUES(?,?,?,?,?,?,?)',
                       (t['id'], doc_id, t['component'], t['key'], t['name'], json.dumps(t['steps']), i))
             for j, raw in enumerate(t['verifies_raw']):
@@ -745,13 +763,17 @@ class Index:
         eff = webdoc_access.compute_effective(explicit, edges, ids)
         rows = [(d, json.dumps(list(v['read'])) if v['read'] is not None else None,
                  json.dumps(list(v['write'])) if v['write'] is not None else None,
+                 json.dumps(list(v['readUsers'])) if v.get('readUsers') is not None else None,
+                 json.dumps(list(v['writeUsers'])) if v.get('writeUsers') is not None else None,
                  1 if v['hidden'] else 0, 1 if v['explicit'] else 0,
                  json.dumps(list(v['inheritedFrom'])) if v['inheritedFrom'] else None)
                 for d, v in eff.items()
-                if v['read'] is not None or v['write'] is not None or v['hidden']]
+                if (v['read'] is not None or v['write'] is not None
+                    or v.get('readUsers') is not None or v.get('writeUsers') is not None
+                    or v['hidden'])]
         if rows:
-            c.executemany('INSERT INTO doc_access_eff(doc_id,read_json,write_json,hidden,explicit,inherited_json)'
-                          ' VALUES(?,?,?,?,?,?)', rows)
+            c.executemany('INSERT INTO doc_access_eff(doc_id,read_json,write_json,read_users_json,write_users_json,hidden,explicit,inherited_json)'
+                          ' VALUES(?,?,?,?,?,?,?,?)', rows)
         # NOTE: the in-memory ACL cache is deliberately NOT dropped here. These
         # rows are not committed yet, so a reader that refilled the cache now
         # would read the OLD rows and re-cache them - a stale, possibly more
@@ -808,8 +830,13 @@ class Index:
                             text = fh.read(16 * 1024 * 1024 + 1)
                     except OSError:
                         return ('skip', doc_id)
+                    from webdoc_parse_worker import ParserBusyError
+                    try:
+                        parsed = self._parse(doc_id, s.get('component'), text, raise_on_busy=True)
+                    except ParserBusyError:
+                        return ('skip', doc_id)
                     return ('doc', doc_id, s['name'], rel, s.get('component'),
-                            self._parse(doc_id, s.get('component'), text), st.st_mtime_ns, st.st_size)
+                            parsed, st.st_mtime_ns, st.st_size)
                 workers = 1  # bounded parser process handles CPU work; keep scan concurrency bounded
                 with ThreadPoolExecutor(max_workers=workers) as ex:
                     for res in ex.map(read_parse, files, chunksize=64):
@@ -860,7 +887,7 @@ class Index:
             c.execute('DELETE FROM %s WHERE %s=?' % (tbl, col), (doc_id,))
 
     # -- write-path (called from serve.py do_PUT / do_DELETE) --
-    def update_doc(self, source, rel, text):
+    def update_doc(self, source, rel, text, raise_on_busy=False):
         with self._wlock:
             c = self._conn()
             src = next((s for s in self.sources if s['name'] == source), None)
@@ -872,7 +899,8 @@ class Index:
                 mtime_ns, size = st.st_mtime_ns, st.st_size
             except OSError:
                 mtime_ns, size = time.time_ns(), len(text)
-            self._write_doc(c, doc_id, source, rel, src.get('component'), text, mtime_ns, size)
+            self._write_doc(c, doc_id, source, rel, src.get('component'), text, mtime_ns, size,
+                            raise_on_busy=raise_on_busy)
             self._relink(c)
             self.generation += 1
             c.commit()
@@ -912,10 +940,12 @@ class Index:
         m = {}
         try:
             c = self._conn()
-            for r in c.execute('SELECT doc_id,read_json,write_json,hidden,explicit,inherited_json FROM doc_access_eff'):
+            for r in c.execute('SELECT doc_id,read_json,write_json,read_users_json,write_users_json,hidden,explicit,inherited_json FROM doc_access_eff'):
                 m[r['doc_id']] = {
                     'read': tuple(json.loads(r['read_json'])) if r['read_json'] else None,
                     'write': tuple(json.loads(r['write_json'])) if r['write_json'] else None,
+                    'readUsers': tuple(json.loads(r['read_users_json'])) if r['read_users_json'] else None,
+                    'writeUsers': tuple(json.loads(r['write_users_json'])) if r['write_users_json'] else None,
                     'hidden': bool(r['hidden']), 'explicit': bool(r['explicit']),
                     'inheritedFrom': tuple(json.loads(r['inherited_json'])) if r['inherited_json'] else (),
                 }
@@ -940,6 +970,42 @@ class Index:
             return json.loads(r['spec_json'])
         except ValueError:
             return None
+
+    def admin_list_docs(self):
+        """All indexed documents with their declared and effective ACLs (administrators only)."""
+        c = self._conn()
+        acl = self.access_map()
+        declared_map = {}
+        for r in c.execute('SELECT doc_id, spec_json FROM doc_access'):
+            if r['spec_json']:
+                try:
+                    declared_map[r['doc_id']] = json.loads(r['spec_json'])
+                except ValueError:
+                    declared_map[r['doc_id']] = None
+        out = []
+        for r in c.execute('SELECT id, source, rel, title, description, mtime_ns, size FROM doc ORDER BY source, id_lc'):
+            did = r['id']
+            eff = acl.get(did)
+            eff_out = {
+                'read': list(eff['read']) if (eff and eff.get('read') is not None) else None,
+                'write': list(eff['write']) if (eff and eff.get('write') is not None) else None,
+                'readUsers': list(eff['readUsers']) if (eff and eff.get('readUsers') is not None) else None,
+                'writeUsers': list(eff['writeUsers']) if (eff and eff.get('writeUsers') is not None) else None,
+                'hidden': bool(eff['hidden']) if eff else False,
+                'explicit': bool(eff['explicit']) if eff else False,
+                'inheritedFrom': list(eff['inheritedFrom']) if eff else [],
+            }
+            out.append({
+                'id': did,
+                'source': r['source'],
+                'rel': r['rel'],
+                'title': r['title'],
+                'description': r['description'],
+                'size': r['size'],
+                'declared': declared_map.get(did),
+                'effective': eff_out,
+            })
+        return out
 
     def canonical_id(self, doc_id):
         """The id EXACTLY as the index stores it, matched case-insensitively.
@@ -997,11 +1063,14 @@ class Index:
             self._owner_cache = (self.generation, m)
         return m
 
-    def access_groups(self):
-        """Every group name mentioned by any document, so the map legend can list
-        groups that exist in the content but not in config.json."""
+    def access_groups(self, gate=None):
+        """Every group name mentioned by visible documents, so the map legend and
+        access panel never leak groups declared exclusively in hidden pages."""
         out = set()
-        for r in self._conn().execute('SELECT groups_json FROM doc_access'):
+        filtering = bool(gate) and not gate.unrestricted
+        for r in self._conn().execute('SELECT doc_id, groups_json FROM doc_access'):
+            if filtering and gate.is_hidden(r['doc_id']):
+                continue
             try:
                 for g in json.loads(r['groups_json'] or '[]'):
                     out.add(g)
@@ -1049,6 +1118,7 @@ class Index:
                 (mq, want, skip)).fetchall()
         except sqlite3.OperationalError:
             return []
+        terms_lc = [t.lower() for t in re.findall(r'\w+', q or '', re.UNICODE)[:12]]
         out = []
         for r in rows:
             if filtering:
@@ -1056,8 +1126,12 @@ class Index:
                 if vis == webdoc_access.HIDDEN:
                     continue
                 if vis == webdoc_access.LOCKED:
-                    # The title is already visible on the map for a locked page, but
-                    # the snippet is body text - withhold it.
+                    # Only surface a LOCKED page when the query matched its
+                    # public title. Returning it on a heading/description/body
+                    # hit would turn /api/index/search into a Boolean oracle.
+                    title_words = re.findall(r'\w+', (r['title'] or '').lower(), re.UNICODE)
+                    if not terms_lc or not all(any(w.startswith(t) for w in title_words) for t in terms_lc):
+                        continue
                     out.append({'id': r['id'], 'title': r['title'], 'snippet': '', 'locked': True})
                     continue
             out.append({'id': r['id'], 'title': r['title'], 'snippet': r['snip']})

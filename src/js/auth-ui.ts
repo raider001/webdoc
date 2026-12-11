@@ -34,7 +34,7 @@
 // ---------------------------------------------------------------------------
 import { elem } from './dom.js';
 import { el, app } from './app-shell.js';
-import { auth, signOut, signInRequired, onAuthChange } from './auth.js';
+import { auth, signOut, signInRequired, onAuthChange, invalidateAccess } from './auth.js';
 import { loadIslands } from './islands.js';
 import type { RestrictedDetail } from './catalog.js';
 
@@ -161,9 +161,11 @@ export function showSignInWall(): Promise<void> {
  */
 export function setupAccountButton(): void {
   const btn = el('accountBtn');
+  const adminBtn = el('adminBtn');
   if (!btn) return;
   const render = () => {
     btn.hidden = !auth.enabled;
+    if (adminBtn) adminBtn.hidden = !(auth.enabled && auth.user && auth.user.admin);
     if (!auth.enabled) return;
     if (auth.user) {
       btn.title = auth.user.displayName + ' (' + auth.user.username + ')';
@@ -180,6 +182,11 @@ export function setupAccountButton(): void {
     // reader - and with auth.ts's access cache full of anonymous answers. Both
     // have to go before the new identity sees anything.
     : showSignInWall().then(() => location.reload())));
+  if (adminBtn) {
+    adminBtn.addEventListener('click', () => {
+      if (auth.user && auth.user.admin) openAdminPanel('docs');
+    });
+  }
   onAuthChange(render);
   render();
   // The contents follow the session on their own, through the island store's
@@ -187,7 +194,19 @@ export function setupAccountButton(): void {
   loadIslands().then(mod => mod.mountAccountButton(btn));
 }
 
-// ---- the account panel ----------------------------------------------------
+// ---- the account panel & admin console ------------------------------------
+export function openAdminPanel(initialTab: 'docs' | 'accounts' | 'trash' = 'docs'): void {
+  if (!auth.user || !auth.user.admin) return;
+  loadIslands().then(mod => mod.openAdminPanel({
+    initialTab,
+    onNavigate: (id: string) => { if (app.navigate) app.navigate(id); },
+    onDocsChanged: () => {
+      invalidateAccess();
+      if (app.invalidateTree) app.invalidateTree();
+    },
+  }));
+}
+
 export function openAccountPanel(): void {
   if (!auth.user) return;
   loadIslands().then(mod => mod.openAccountPanel({
@@ -195,12 +214,8 @@ export function openAccountPanel(): void {
     // already rendered was fetched as somebody, and the anonymous reader must
     // not inherit it.
     onSignOut: () => signOut().then(() => location.reload()),
+    onOpenAdmin: (tab) => openAdminPanel(tab || 'accounts'),
   }));
-}
-
-// ---- the administrator's user list ---------------------------------------
-export function openAdminPanel(): void {
-  loadIslands().then(mod => mod.openAdminPanel());
 }
 
 // ---- the restricted-page screen ------------------------------------------

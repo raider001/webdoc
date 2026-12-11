@@ -112,22 +112,42 @@ export function mountAccountButton(target: Element): void {
  * @param opts - onSignOut runs after the panel closes;
  *   auth-ui.js signs out and reloads
  */
-export function openAccountPanel(opts: { onSignOut: () => void }): void {
+export function openAccountPanel(opts: {
+  onSignOut: () => void;
+  onOpenAdmin?: (tab?: 'docs' | 'accounts' | 'trash') => void;
+}): void {
   overlay(AccountPanel, close => ({
     onClose: close,
-    // Close first, then open the list: the two are alternatives, not a stack.
-    onManage: () => { close(); openAdminPanel(); },
+    // Close first, then open the admin console: the two are alternatives, not a stack.
+    onManage: () => {
+      close();
+      if (opts.onOpenAdmin) opts.onOpenAdmin('docs');
+      else openAdminPanel({ initialTab: 'docs' });
+    },
     onSignOut: () => { close(); opts.onSignOut(); },
   }));
 }
 
 /**
- * The administrator's account list. The create dialog it opens is a SEPARATE
- * body-level overlay, so the two scrims are siblings as they were before.
+ * The administrator's console (Documents & Permissions, Accounts, Trash).
+ * The create-user dialog it opens is a SEPARATE body-level overlay, so the two
+ * scrims remain siblings.
  */
-export function openAdminPanel(): void {
+export function openAdminPanel(opts?: {
+  initialTab?: 'docs' | 'accounts' | 'trash';
+  onNavigate?: (id: string) => void;
+  onDocsChanged?: () => void;
+}): void {
   overlay(AdminPanel, close => ({
     onClose: close,
+    initialTab: (opts && opts.initialTab) || 'docs',
+    onNavigate: (id: string) => {
+      close();
+      if (opts && opts.onNavigate) opts.onNavigate(id);
+    },
+    onDocsChanged: () => {
+      if (opts && opts.onDocsChanged) opts.onDocsChanged();
+    },
     onAddAccount: (onCreated: () => void) => {
       overlay(CreateUserDialog, closeCreate => ({ onClose: closeCreate, onCreated: onCreated }));
     },
