@@ -1082,6 +1082,76 @@ class TestHttpSecurityHardening(unittest.TestCase):
         finally:
             fx.close()
 
+    def test_branded_html_otp_email_cid_logo_and_injection_defense(self):
+        """OTP emails emit multipart/alternative plain+HTML with inline CID PNG logo
+        and sanitize colors, URLs, logo magic bytes, and HTML text fields."""
+        with tempfile.TemporaryDirectory() as td:
+            logo_png = Path(td) / "brand.png"
+            logo_png.write_bytes(PNG_1X1)
+            bad_svg = Path(td) / "evil.svg"
+            bad_svg.write_text("<svg onload='alert(1)'></svg>", encoding="utf-8")
+
+            cfg = webdoc_mail.SmtpConfig({
+                "sink": "memory",
+                "from": "noreply@example.com",
+                "fromName": "Acme Docs",
+                "brand": {
+                    "logoFile": str(logo_png),
+                    "logoAlt": "Acme Brand",
+                    "logoWidth": 140,
+                    "siteUrl": "https://docs.example.com",
+                    "tagline": "Private Portal <script>alert(1)</script>",
+                    "bgColor": "#0d0616",
+                    "cardColor": "#160d26",
+                    "borderColor": "#281a40",
+                    "textColor": "#efe9f5",
+                    "mutedColor": "#ab9fbe",
+                    "accentColor": "#d946ef",
+                    "accentSecondary": "#22d3ee",
+                },
+            }, here=td)
+            mailer = webdoc_mail.Mailer(cfg)
+            msg, info = mailer.build_otp_message(
+                "user@example.com", "12345678",
+                site_title="Acme <Docs>", expires_minutes=10, client_ip="203.0.113.5",
+            )
+            self.assertTrue(info["hasLogo"])
+            self.assertEqual(msg.get_content_type(), "multipart/alternative")
+            self.assertIn("1234-5678", info["body"])
+            self.assertIn("1234-5678", info["html"])
+            self.assertIn("cid:" + webdoc_mail.BRAND_LOGO_CID, info["html"])
+            self.assertIn("#d946ef", info["html"])
+            self.assertIn("#22d3ee", info["html"])
+            self.assertIn("https://docs.example.com", info["html"])
+            self.assertNotIn("<script>", info["html"])
+            self.assertIn("&lt;script&gt;", info["html"])
+            self.assertIn("Acme &lt;Docs&gt;", info["html"])
+
+            # Verify inline PNG MIME attachment is present inside the HTML related part.
+            raw_mime = msg.as_string()
+            self.assertIn("Content-Type: image/png", raw_mime)
+            self.assertIn(webdoc_mail.BRAND_LOGO_CID, raw_mime)
+
+            # Verify malicious CSS colors, non-HTTPS logoUrl, and SVG logoFile are rejected.
+            bad_cfg = webdoc_mail.SmtpConfig({
+                "sink": "memory",
+                "brand": {
+                    "logoFile": str(bad_svg),
+                    "logoUrl": "javascript:alert(1)",
+                    "siteUrl": "javascript:alert(2)",
+                    "bgColor": "red; background:url(https://evil.example/x)",
+                    "accentColor": "expression(alert(1))",
+                },
+            }, here=td)
+            bad_mailer = webdoc_mail.Mailer(bad_cfg)
+            _, bad_info = bad_mailer.build_otp_message("user@example.com", "87654321")
+            self.assertFalse(bad_info["hasLogo"])
+            self.assertNotIn("javascript:", bad_info["html"])
+            self.assertNotIn("expression(", bad_info["html"])
+            self.assertNotIn("evil.example", bad_info["html"])
+            self.assertIn("#0f172a", bad_info["html"])
+            self.assertIn("#38bdf8", bad_info["html"])
+
 
 if __name__ == "__main__":
     unittest.main()

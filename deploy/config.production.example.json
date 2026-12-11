@@ -52,7 +52,21 @@
       "passwordEnv": "WEBDOC_SMTP_PASSWORD",
       "from": "noreply@example.com",
       "fromName": "WebDocs",
-      "timeoutSec": 15
+      "timeoutSec": 15,
+      "brand": {
+        "logoFile": "",
+        "logoAlt": "WebDocs",
+        "logoWidth": 136,
+        "siteUrl": "https://docs.example.com",
+        "tagline": "Private Documentation Portal",
+        "bgColor": "#0f172a",
+        "cardColor": "#1e293b",
+        "borderColor": "#334155",
+        "textColor": "#f8fafc",
+        "mutedColor": "#94a3b8",
+        "accentColor": "#38bdf8",
+        "accentSecondary": "#818cf8"
+      }
     },
     "usersFile": "/data/auth/users.json",
     "tokensFile": "/data/auth/tokens.json",

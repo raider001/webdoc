@@ -289,7 +289,7 @@ the accounts panel cannot silently create a group nothing grants.
 | `loginMode` | string | `"password"` | Sign-in method: `"password"`, `"email_otp"` (passwordless one-time email codes), or `"both"`. |
 | `totp` | string | `"off"` | TOTP 2FA policy: `"off"`, `"admins"` (mandatory for administrators), or `"all"`. Set `WEBDOC_AUTH_KEY` in the environment to encrypt TOTP secrets at rest. |
 | `totpIssuer` | string | `siteTitle` | Issuer label shown in authenticator apps during TOTP QR enrollment. |
-| `smtp` | object | — | Outbound mail settings for `email_otp` (`host`, `port`, `tls`, `username`, `passwordEnv`, `from`, or `sink: "console"` for local testing). |
+| `smtp` | object | — | Outbound mail settings for `email_otp` (`host`, `port`, `starttls`, `useSsl`, `username`, `passwordEnv`, `from`, `fromName`, or `sink: "console"` for local testing). Accepts an optional `brand` object (`logoFile` inline PNG/JPEG/GIF CID attachment, `logoUrl`, `logoAlt`, `logoWidth`, `siteUrl`, `tagline`, `footerNote`, `bgColor`, `cardColor`, `borderColor`, `textColor`, `mutedColor`, `accentColor`, `accentSecondary`) to style the multipart HTML sign-in email. |
 | `sessionIdleMinutes` | int | `480` | Idle timeout. |
 | `sessionMaxHours` | int | `720` | Absolute session lifetime. |
 | `passwordMinLength` | int | `10` | Minimum password length (never below 8). |
