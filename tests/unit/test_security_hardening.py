@@ -1117,6 +1117,8 @@ class TestHttpSecurityHardening(unittest.TestCase):
             )
             self.assertTrue(info["hasLogo"])
             self.assertEqual(msg.get_content_type(), "multipart/alternative")
+            self.assertTrue(bool(msg["Date"]))
+            self.assertTrue(str(msg["Message-ID"]).endswith("@example.com>"))
             self.assertIn("1234-5678", info["body"])
             self.assertIn("1234-5678", info["html"])
             self.assertIn("cid:" + webdoc_mail.BRAND_LOGO_CID, info["html"])

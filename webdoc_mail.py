@@ -10,6 +10,7 @@ Credentials are ALWAYS read from an environment variable (default WEBDOC_SMTP_PA
 never stored in plaintext inside config.json.
 """
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 import html
 import os
 import re
@@ -228,7 +229,7 @@ class Mailer:
             '<table role="presentation" width="520" cellpadding="0" cellspacing="0" border="0" '
             'style="width:100%%;max-width:520px;background-color:%s;border:1px solid %s;'
             'border-radius:16px;overflow:hidden;border-collapse:separate;">'
-            '<tr><td style="height:4px;line-height:4px;font-size:0;background-color:%s;'
+            '<tr><td style="height:4px;line-height:4px;font-size:1px;background-color:%s;'
             'background-image:linear-gradient(90deg,%s 0%%,%s 100%%);">&nbsp;</td></tr>'
             '%s'
             '<tr><td align="center" style="padding:%s 32px 8px 32px;">'
@@ -254,7 +255,7 @@ class Mailer:
             '</table>'
             '</td></tr>'
             '%s'
-            '<tr><td style="padding:0 32px;"><div style="height:1px;background-color:%s;font-size:0;line-height:1px;">&nbsp;</div></td></tr>'
+            '<tr><td style="padding:0 32px;"><div style="height:1px;background-color:%s;font-size:1px;line-height:1px;">&nbsp;</div></td></tr>'
             '<tr><td align="center" style="padding:18px 32px 26px 32px;">'
             '<p style="margin:0;font-size:12px;line-height:1.55;color:%s;">'
             'If you did not request this sign-in code, you can safely ignore this email &mdash; '
@@ -299,11 +300,15 @@ class Mailer:
         html_body = self._render_otp_html(title, formatted, expires_minutes, client_ip, bool(logo_bytes))
 
         msg = EmailMessage()
-        from_header = "%s <%s>" % (self.cfg.from_name, _safe_header(self.cfg.from_addr, 254)) \
-            if self.cfg.from_name else _safe_header(self.cfg.from_addr, 254)
+        from_addr_clean = _safe_header(self.cfg.from_addr, 254)
+        from_domain = from_addr_clean.rsplit("@", 1)[1] if "@" in from_addr_clean else "localhost"
+        from_header = "%s <%s>" % (self.cfg.from_name, from_addr_clean) \
+            if self.cfg.from_name else from_addr_clean
         msg["From"] = from_header
         msg["To"] = to_clean
         msg["Subject"] = _safe_header(subject, 200)
+        msg["Date"] = formatdate(localtime=False)
+        msg["Message-ID"] = make_msgid(domain=from_domain)
         msg["Auto-Submitted"] = "auto-generated"
         msg.set_content(body)
         msg.add_alternative(html_body, subtype="html")
