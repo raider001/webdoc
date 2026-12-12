@@ -701,7 +701,7 @@ async function onExternalChange(): Promise<void> {
 // template either: overlays.ensureOverlayHosts() creates them at boot. They get
 // their own list and their own assertion, run AFTER that call.
 const REQUIRED_IDS = [
-  'accountBtn', 'brand', 'content', 'covBtn', 'crumbs', 'deleteBtn', 'doc-tree',
+  'accountBtn', 'authDock', 'brand', 'content', 'covBtn', 'crumbs', 'deleteBtn', 'doc-tree',
   'docSearch', 'drawerClose', 'editBtn', 'footNext', 'footPrev', 'graphBtn',
   'hamburger', 'live', 'newDocBtn', 'scrim', 'searchResults', 'themeBtn',
   'tocList', 'treeList', 'treeSearch'
@@ -806,7 +806,14 @@ async function boot(): Promise<void> {
   // which the server answers differently depending on who is asking.
   await loadAuth();
   if (!state.site.readOnly) setupAccountButton();
-  else mustEl('accountBtn').hidden = true;
+  else {
+    mustEl('accountBtn').hidden = true;
+    const dock = el('authDock');
+    if (dock) dock.hidden = true;
+    const ab = el('adminBtn');
+    if (ab) ab.hidden = true;
+    document.body.classList.remove('has-auth-dock', 'has-admin-btn');
+  }
   if (signInRequired()) {
     // BOOT IS SUSPENDED HERE, and that is the point. Nothing below this line -
     // waitForIndex, buildRequirementIndex, the tree mount, route(), the change

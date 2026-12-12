@@ -57,9 +57,9 @@ export interface IslandModule {
   mountFolderPage: (target: Element, info: FolderInfo, opts?: { canWrite?: boolean, onCreatePage?: () => void }) => { destroy: () => void };
   /** the full-screen wall; removes itself before reporting success */
   mountSignInWall: (target: Element, opts: { onSignedIn: () => void }) => void;
-  /** the header button's contents only */
+  /** the bottom-right account button's contents only */
   mountAccountButton: (target: Element) => void;
-  openAccountPanel: (opts: { onSignOut: () => void, onOpenAdmin?: (tab?: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash') => void }) => void;
+  openAccountPanel: (opts: { onSignOut: () => void }) => void;
   openAdminPanel: (opts?: { initialTab?: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash', onNavigate?: (id: string) => void, onDocsChanged?: () => void, onAuthChanged?: () => void, onProjectsChanged?: () => void, onTabChange?: (tab: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash') => void }) => void;
   mountAdminPage: (target: Element, opts: { initialTab?: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash', onClose: () => void, onNavigate?: (id: string) => void, onDocsChanged?: () => void, onAuthChanged?: () => void, onProjectsChanged?: () => void, onTabChange?: (tab: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash') => void }) => { destroy: () => void };
   mountRestrictedPage: (target: Element, docId: string, detail: Record<string, unknown>, opts: { onSignIn: () => void }) => { destroy: () => void };

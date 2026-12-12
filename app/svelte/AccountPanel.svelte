@@ -1,7 +1,7 @@
 <!--
   The "Your account" dialog: identity, access groups, TOTP 2FA setup/disable,
-  scoped API / MCP token management, password change (when password mode is on),
-  and the link into admin account management.
+  scoped API / MCP token management, and password change (when password mode
+  is on). Kept completely separate from the Admin Console.
 -->
 <script lang="ts">
   import {
@@ -16,11 +16,10 @@
 
   type Props = {
     onClose: () => void;
-    onManage: () => void;
     onSignOut: () => void;
   };
 
-  let { onClose, onManage, onSignOut }: Props = $props();
+  let { onClose, onSignOut }: Props = $props();
   const uid = $props.id();
 
   const user = $derived(authView.user);
@@ -30,7 +29,6 @@
   const isAdmin = $derived(!!(user && user.admin));
   const isDomainAdmin = $derived(!!(user && user.domainAdmin));
   const adminDomains = $derived((user && user.adminDomains) || []);
-  const canOpenAdmin = $derived(isAdmin || isDomainAdmin);
   const groups = $derived((user && user.groups) || []);
   const totpEnabled = $derived(!!(user && user.totpEnabled));
   const showPasswordForm = $derived(authView.loginMode !== 'email_otp');
@@ -197,7 +195,6 @@
       <div class="group-chips">
         {#each uniqueStrings(groups) as group (group)}<GroupChip name={group} />{:else}<span class="auth-muted">No groups</span>{/each}
       </div>
-      {#if canOpenAdmin}<button class="btn" type="button" onclick={onManage}>Open Admin Console…</button>{/if}
 
       {#if showTotpSection}
         <hr class="auth-rule" />

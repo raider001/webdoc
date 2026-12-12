@@ -76,15 +76,49 @@
 }
 .auth-rule { border: 0; border-top: 1px solid var(--border); margin: 20px 0 4px; }
 
-/* ---- header account button --------------------------------------------- */
-/* .account-initial is rendered by app/svelte/AccountButton.svelte, INSIDE
-   #accountBtn; the button element itself is declared in app/index.html and its
-   hidden/title/aria-label are still written by auth-ui.js. */
+/* ---- bottom-right account & admin dock --------------------------------- */
+/* Keeps identity and admin entry points out of the top-right document workflow
+   bar. #authDock, #adminBtn and #accountBtn are declared in app/index.html;
+   #adminBtn is unhidden only for signed-in Global/Domain Admins. */
+.auth-dock {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 35;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--surface) 90%, transparent);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+.auth-dock-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+}
 .account-initial {
   display: grid; place-items: center; width: 100%; height: 100%;
   font-size: 12px; font-weight: 700; letter-spacing: .02em;
 }
-#accountBtn[hidden], #adminBtn[hidden] { display: none; }
+#authDock[hidden], #accountBtn[hidden], #adminBtn[hidden] { display: none; }
+
+/* Clear the bottom-right dock in footer, map, coverage, and editor views. */
+body.has-auth-dock .app-footer { padding-right: 78px; }
+body.has-auth-dock.has-admin-btn .app-footer { padding-right: 124px; }
+body.has-auth-dock .graph-controls { bottom: 72px; }
+body.has-auth-dock .graph-groups { bottom: 188px; }
+body.has-auth-dock .cov-report { padding-bottom: 76px; }
+body.has-auth-dock .editor-meta { padding-bottom: 76px; }
+@media (max-width: 640px) {
+  .auth-dock { right: 12px; bottom: 12px; padding: 4px; gap: 6px; }
+  body.has-auth-dock .app-footer { padding-right: 70px; }
+  body.has-auth-dock.has-admin-btn .app-footer { padding-right: 114px; }
+}
 
 /* ---- account + admin panels -------------------------------------------- */
 /* app/svelte/Modal.svelte (.modal-wide), AccountPanel.svelte (.auth-who,
@@ -446,7 +480,7 @@
 
 /* ---- Dedicated full-page Admin Console view (#/admin/<tab>) ---- */
 body.is-admin-view .content-pane {
-  padding: 20px 28px 40px;
+  padding: 20px 28px 80px;
   max-width: none;
   margin: 0;
   width: 100%;
@@ -526,7 +560,7 @@ body.is-admin-view .app-footer { display: none; }
 }
 .admin-page .admin-list { max-height: none; overflow: visible; }
 @media (max-width: 860px) {
-  body.is-admin-view .content-pane { padding: 14px 14px 32px; }
+  body.is-admin-view .content-pane { padding: 14px 14px 76px; }
   .admin-page-shell { grid-template-columns: 1fr; gap: 14px; }
   .admin-sidebar {
     position: static;

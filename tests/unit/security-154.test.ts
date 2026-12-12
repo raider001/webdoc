@@ -23,7 +23,13 @@ describe('browser audit replays 154', () => {
     const styles = document.createElement('style');
     styles.textContent = ['app', 'editor', 'auth'].map(name => readFileSync(`app/css/${name}.css`, 'utf8')).join('\n');
     document.head.append(styles);
-    const controls = ['editBtn', 'deleteBtn', 'newDocBtn', 'adminBtn', 'accountBtn'].map(id => shell.getElementById(id)!);
+    const controls = ['editBtn', 'deleteBtn', 'newDocBtn', 'authDock', 'adminBtn', 'accountBtn'].map(id => shell.getElementById(id)!);
+    const header = shell.querySelector('header.app-header')!;
+    const dock = shell.getElementById('authDock')!;
+    expect(header.querySelector('#accountBtn')).toBeNull();
+    expect(header.querySelector('#adminBtn')).toBeNull();
+    expect(dock.querySelector('#accountBtn')).not.toBeNull();
+    expect(dock.querySelector('#adminBtn')).not.toBeNull();
     document.body.append(...controls);
     try {
       for (const control of controls) {

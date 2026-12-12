@@ -95,9 +95,9 @@ export function mountSignInWall(target: Element, opts: { onSignedIn: () => void 
 }
 
 /**
- * The header account button's CONTENTS. #accountBtn itself keeps its `hidden`,
- * `title`, `aria-label` and click handler in auth-ui.js - a component cannot set
- * attributes on its own mount target, and the click leads to a reload.
+ * The bottom-right account button's CONTENTS. #accountBtn itself keeps its
+ * `hidden`, `title`, `aria-label` and click handler in auth-ui.js - a component
+ * cannot set attributes on its own mount target, and the click leads to a reload.
  *
  * No handle: the button outlives everything, exactly like the drawer islands.
  * @param target - #accountBtn
@@ -108,22 +108,15 @@ export function mountAccountButton(target: Element): void {
 }
 
 /**
- * "Your account".
+ * "Your account" (personal settings only — decoupled from the Admin Console).
  * @param opts - onSignOut runs after the panel closes;
  *   auth-ui.js signs out and reloads
  */
 export function openAccountPanel(opts: {
   onSignOut: () => void;
-  onOpenAdmin?: (tab?: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash') => void;
 }): void {
   overlay(AccountPanel, close => ({
     onClose: close,
-    // Close first, then open the admin console: the two are alternatives, not a stack.
-    onManage: () => {
-      close();
-      if (opts.onOpenAdmin) opts.onOpenAdmin('docs');
-      else openAdminPanel({ initialTab: 'docs' });
-    },
     onSignOut: () => { close(); opts.onSignOut(); },
   }));
 }

@@ -75,6 +75,13 @@ const { mockAuthState, listeners, mocks } = vi.hoisted(() => {
     deleteAdminProject: vi.fn(),
     listTrash: vi.fn(),
     restoreTrash: vi.fn(),
+    listTokens: vi.fn(),
+    createToken: vi.fn(),
+    revokeToken: vi.fn(),
+    changePassword: vi.fn(),
+    setupTotp: vi.fn(),
+    confirmTotp: vi.fn(),
+    disableTotp: vi.fn(),
   };
   return { mockAuthState, listeners, mocks };
 });
@@ -119,11 +126,14 @@ vi.mock('./stores/auth.svelte.js', () => ({
     get needsBootstrap() { return mockAuthState.needsBootstrap; },
     get mcpEnabled() { return mockAuthState.mcpEnabled; },
     get policy() { return mockAuthState.policy; },
+    get loginMode() { return 'email_otp'; },
+    get totp() { return 'admins'; },
     groupsVersion: 0,
   },
 }));
 
 import AdminPanel from './AdminPanel.svelte';
+import AccountPanel from './AccountPanel.svelte';
 
 async function flushUi() {
   for (let i = 0; i < 6; i++) {
@@ -689,5 +699,29 @@ describe('AdminPanel enriched Console', () => {
       { type: 'project', project: 'Platform' },
       expect.objectContaining({ read: ['guest'] }),
     );
+  });
+
+  it('keeps AccountPanel strictly separate from Admin Console even for admins', async () => {
+    mockAuthState.user = {
+      username: 'root',
+      displayName: 'Root Admin',
+      groups: ['admins'],
+      admin: true,
+      authenticated: true,
+    };
+    mocks.listTokens.mockResolvedValue({ tokens: [], allScopes: ['docs:read'], maxDays: 90 });
+    notifyAuth();
+
+    const { container } = render(AccountPanel, {
+      props: {
+        onClose: vi.fn(),
+        onSignOut: vi.fn(),
+      },
+    });
+    await flushUi();
+
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>('button')].map(b => b.textContent?.trim() || '');
+    expect(buttons.some(t => /admin console/i.test(t))).toBe(false);
+    expect(buttons).toContain('Sign out');
   });
 });

@@ -1,5 +1,5 @@
 <!--
-  The CONTENTS of the header's account button (#accountBtn) - the signed-in
+  The CONTENTS of the bottom-right account button (#accountBtn) - the signed-in
   account's initials, or the generic user icon when nobody is.
 
   Only the contents. #accountBtn itself is declared in app/index.html, and its

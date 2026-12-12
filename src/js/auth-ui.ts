@@ -150,26 +150,30 @@ export function showSignInWall(): Promise<void> {
   });
 }
 
-// ---- the header's account button -----------------------------------------
+// ---- bottom-right account & admin dock -----------------------------------
 /**
- * Wire the header account button: it shows who is signed in, and opens the
- * account panel. Hidden entirely when the server has accounts switched off, so a
- * server without auth looks exactly as it did before.
- *
- * The button's CONTENTS are an island; its `hidden`, `title`, `aria-label` and
- * click handler stay here, because a component cannot set attributes on the
- * element it was mounted into - and because the signed-out branch of the click
- * ends in a reload that must not move into the bundle.
+ * Wire the bottom-right account & admin utility dock:
+ *   - `#accountBtn` shows who is signed in and opens "Your account" (or Sign in
+ *     when signed out).
+ *   - `#adminBtn` appears beside `#accountBtn` ONLY for signed-in Global Admins
+ *     or Domain Admins and opens the dedicated `#/admin` Admin Console view.
+ * Both (and `#authDock`) stay hidden entirely when accounts are switched off,
+ * leaving the top-right header focused strictly on the document workflow.
  */
 export function setupAccountButton(): void {
+  const dock = el('authDock');
   const btn = el('accountBtn');
   const adminBtn = el('adminBtn');
   if (!btn) return;
   const render = () => {
-    btn.hidden = !auth.enabled;
-    const canAdmin = !!(auth.enabled && auth.user && (auth.user.admin || auth.user.domainAdmin));
+    const enabled = !!auth.enabled;
+    const canAdmin = !!(enabled && auth.user && (auth.user.admin || auth.user.domainAdmin));
+    if (dock) dock.hidden = !enabled;
+    btn.hidden = !enabled;
     if (adminBtn) adminBtn.hidden = !canAdmin;
-    if (!auth.enabled) return;
+    document.body.classList.toggle('has-auth-dock', enabled);
+    document.body.classList.toggle('has-admin-btn', canAdmin);
+    if (!enabled) return;
     if (auth.user) {
       btn.title = auth.user.displayName + ' (' + auth.user.username + ')';
       btn.setAttribute('aria-label', 'Account: ' + auth.user.displayName);
@@ -275,7 +279,6 @@ export function openAccountPanel(): void {
     // already rendered was fetched as somebody, and the anonymous reader must
     // not inherit it.
     onSignOut: () => signOut().then(() => location.reload()),
-    onOpenAdmin: (tab) => openAdminPanel(tab || 'domains'),
   }));
 }
 
