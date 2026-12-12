@@ -8,7 +8,7 @@
     changePassword, setupTotp, confirmTotp, disableTotp,
     listTokens, createToken, revokeToken, formatDomainScope,
   } from '/js/auth.js';
-  import type { QrMatrix, ApiTokenRecord } from '/js/auth.js';
+  import type { QrMatrix, ApiTokenRecord, TokenProjectOption } from '/js/auth.js';
   import { uniqueStrings } from '/js/lists.js';
   import { authView } from './stores/auth.svelte.js';
   import Modal from './Modal.svelte';
@@ -54,9 +54,11 @@
   // Scoped MCP / API Tokens state
   let tokens: ApiTokenRecord[] | null = $state(null);
   let allScopes: string[] = $state(['docs:read', 'docs:write', 'images:write', 'docs:delete']);
+  let availableProjects: TokenProjectOption[] = $state([]);
   let maxDays = $state(90);
   let newTokenName = $state('');
   let newTokenDays = $state(30);
+  let selectedProjects: string[] = $state([]);
   let newTokenPrefixes = $state('');
   let selectedScopes: string[] = $state(['docs:read']);
   let mintedToken = $state('');
@@ -69,7 +71,13 @@
     if (!res) { tokens = []; return; }
     tokens = res.tokens;
     allScopes = res.allScopes;
+    availableProjects = res.projects || [];
     maxDays = res.maxDays || 90;
+  }
+
+  function projectTitle(slug: string): string {
+    const found = availableProjects.find(p => p.name === slug);
+    return found ? found.title : slug;
   }
 
   refreshTokens();
@@ -138,6 +146,12 @@
       : selectedScopes.filter(s => s !== scope);
   }
 
+  function toggleProject(projectName: string, checked: boolean): void {
+    selectedProjects = checked
+      ? uniqueStrings([...selectedProjects, projectName])
+      : selectedProjects.filter(p => p !== projectName);
+  }
+
   async function onCreateToken(ev: SubmitEvent): Promise<void> {
     ev.preventDefault();
     tokenBusy = true;
@@ -148,6 +162,7 @@
       name: newTokenName.trim(),
       scopes: selectedScopes,
       expiresDays: Number(newTokenDays) || 30,
+      ...(selectedProjects.length ? { projects: selectedProjects } : {}),
       ...(prefixes.length ? { pathPrefixes: prefixes } : {}),
     });
     tokenBusy = false;
@@ -158,6 +173,7 @@
     }
     mintedToken = r.token || '';
     newTokenName = '';
+    selectedProjects = [];
     newTokenPrefixes = '';
     tokenMsgKind = 'is-ok';
     tokenMsg = 'Token created. Copy it now — it will not be shown again.';
@@ -270,22 +286,47 @@
           <label for="{uid}-tok-days">Expires in (days, max {maxDays})</label>
           <input type="number" id="{uid}-tok-days" min="1" max={maxDays} bind:value={newTokenDays} />
         </div>
+        {#if availableProjects.length}
+          <div class="modal-field">
+            <span class="auth-field-label">Allowed projects</span>
+            <p class="auth-field-hint">Select one or more projects to isolate this token. Leave all unchecked to allow every project you can access.</p>
+            <div class="auth-project-list">
+              {#each availableProjects as proj (proj.name)}
+                <label class="auth-project-item">
+                  <input
+                    type="checkbox"
+                    checked={selectedProjects.includes(proj.name)}
+                    onchange={ev => toggleProject(proj.name, ev.currentTarget.checked)}
+                  />
+                  <span>{proj.title}</span>
+                  {#if proj.title !== proj.name}<code class="auth-project-slug">{proj.name}</code>{/if}
+                </label>
+              {/each}
+            </div>
+          </div>
+        {/if}
         <div class="modal-field">
-          <label for="{uid}-tok-pre">Optional path prefixes (comma-separated, e.g. Docs/engineering)</label>
-          <input type="text" id="{uid}-tok-pre" placeholder="Leave blank for all accessible docs" bind:value={newTokenPrefixes} />
+          <span class="auth-field-label">Scopes</span>
+          <div class="auth-scope-list">
+            {#each allScopes as scope (scope)}
+              <label class="auth-scope-item">
+                <input
+                  type="checkbox"
+                  checked={selectedScopes.includes(scope)}
+                  onchange={ev => toggleScope(scope, ev.currentTarget.checked)}
+                />
+                <code>{scope}</code>
+              </label>
+            {/each}
+          </div>
         </div>
-        <div class="auth-scope-list">
-          {#each allScopes as scope (scope)}
-            <label class="auth-scope-item">
-              <input
-                type="checkbox"
-                checked={selectedScopes.includes(scope)}
-                onchange={ev => toggleScope(scope, ev.currentTarget.checked)}
-              />
-              <code>{scope}</code>
-            </label>
-          {/each}
-        </div>
+        <details class="auth-advanced">
+          <summary>Advanced: restrict to specific folder / path prefixes</summary>
+          <div class="modal-field">
+            <label for="{uid}-tok-pre">Optional path prefixes (comma-separated, e.g. Docs/engineering)</label>
+            <input type="text" id="{uid}-tok-pre" placeholder="Leave blank for entire allowed project(s)" bind:value={newTokenPrefixes} />
+          </div>
+        </details>
         <div class="auth-actions">
           <button class="btn" type="submit" disabled={tokenBusy}>Create token</button>
         </div>
@@ -307,6 +348,7 @@
                 <strong>{tok.name}</strong> <code>{tok.id}</code>
                 {#if isAdmin && tok.owner !== username}<span class="auth-muted">(@{tok.owner})</span>{/if}
                 <div class="auth-muted">
+                  Projects: {tok.projects && tok.projects.length ? tok.projects.map(projectTitle).join(', ') : 'All accessible'} ·
                   Scopes: {tok.scopes.join(', ')} · Expires: {tok.expiresAt.slice(0, 10)}
                   {#if tok.pathPrefixes.length} · Prefixes: {tok.pathPrefixes.join(', ')}{/if}
                 </div>

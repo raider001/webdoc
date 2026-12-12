@@ -1587,20 +1587,37 @@ class MutationHandler:
             return self._json(403, {"error": "acl:write scope requires access-management rights"})
         if ("runs:execute" in requested) and not self.principal.admin:
             return self._json(403, {"error": "only administrators may mint runs:execute tokens"})
+        raw_projects = body.get("projects")
+        validated_projects = None
+        if raw_projects is not None:
+            if not isinstance(raw_projects, list):
+                return self._json(400, {"error": "projects must be a list"})
+            cleaned_projs = [str(p).strip() for p in raw_projects if str(p).strip()]
+            if cleaned_projs:
+                root_cfg = type(self).config
+                visible_by_name = {
+                    p["name"]: p for p in (root_cfg.get("projects") or ())
+                    if self._project_visible_to_caller(p)
+                }
+                invalid = [p for p in cleaned_projs if p not in visible_by_name]
+                if invalid:
+                    return self._json(400, {"error": "Unknown or inaccessible project(s): " + ", ".join(invalid)})
+                validated_projects = list(dict.fromkeys(cleaned_projs))
         raw_token, info = self.tokens.create(
             rec["username"],
             body.get("name"),
             list(requested),
             created_by=self.principal.username,
             expires_days=body.get("expiresDays", 30),
-            projects=body.get("projects"),
+            projects=validated_projects,
             sources=body.get("sources"),
             path_prefixes=body.get("pathPrefixes"),
         )
         if not raw_token:
             return self._json(400, {"error": info})
         self._audit("token.create", resource=info["id"], outcome="allow",
-                    detail={"owner": rec["username"], "scopes": info["scopes"], "name": info["name"]})
+                    detail={"owner": rec["username"], "scopes": info["scopes"],
+                            "projects": info.get("projects") or [], "name": info["name"]})
         return self._json(201, {"ok": True, "token": raw_token, "record": info})
 
     def _tokens_delete(self, token_id):

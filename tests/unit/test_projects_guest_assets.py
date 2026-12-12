@@ -59,6 +59,7 @@ class TestProjectsGuestAndHardenedAssets(unittest.TestCase):
             "projectsDir": self.projects_dir,
             "sources": [{"name": "Docs", "path": self.docs_dir, "component": "DOC"}],
             "defaultDoc": "Docs/overview",
+            "mcp": {"enabled": True},
             "auth": {
                 "enabled": True,
                 "publicRead": False,
@@ -85,7 +86,8 @@ class TestProjectsGuestAndHardenedAssets(unittest.TestCase):
             for k in ("config", "indexes", "index", "users", "groups", "domains", "projects",
                       "sessions", "otps", "challenges", "mailer", "tokens", "audit",
                       "login_limiter", "ip_limiter", "register_limiter", "api_limiter",
-                      "upload_limiter", "run_limiter", "csp")
+                      "upload_limiter", "run_limiter", "mcp_call_limiter", "mcp_write_limiter",
+                      "mcp_delete_limiter", "csp")
         }
         serve.DocHandler.config = self.cfg
         self.handler_cls = serve.handler_class(read_only=False)
@@ -380,6 +382,93 @@ class TestProjectsGuestAndHardenedAssets(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertFalse(os.path.exists(os.path.join(self.projects_dir, "secret-ops")))
         self.assertTrue(os.path.isdir(os.path.join(self.projects_dir, ".webdoc-deleted-projects")))
+
+    def test_project_scoped_mcp_tokens(self):
+        adm_cookies, adm_csrf = self._login("admin", "AdminPass!1234")
+        alice_cookies, alice_csrf = self._login("alice", "AlicePass!1234")
+
+        # Create one public dynamic project and one private hidden dynamic project.
+        for slug, title in (("public-guides", "Public Guides"), ("secret-ops", "Secret Ops")):
+            st, raw, _, _ = self._req(
+                "POST", "/api/admin/projects/create",
+                body={"name": slug, "title": title},
+                cookies=adm_cookies, csrf=adm_csrf,
+            )
+            self.assertEqual(st, 201, raw.decode("utf-8", "replace"))
+        st, _, _, _ = self._req(
+            "POST", "/api/admin/domains/access",
+            body={"scope": {"type": "project", "project": "public-guides"}, "access": {"read": ["guest"], "hidden": False}},
+            cookies=adm_cookies, csrf=adm_csrf,
+        )
+        self.assertEqual(st, 200)
+
+        # GET /api/auth/tokens only lists projects visible to the caller.
+        st, raw, _, _ = self._req("GET", "/api/auth/tokens", cookies=alice_cookies)
+        self.assertEqual(st, 200)
+        alice_projs = {p["name"] for p in json.loads(raw)["projects"]}
+        self.assertIn("public-guides", alice_projs)
+        self.assertNotIn("secret-ops", alice_projs)
+
+        # Alice cannot mint a token scoped to an inaccessible private project.
+        st, raw, _, _ = self._req(
+            "POST", "/api/auth/tokens",
+            body={"name": "Probe", "scopes": ["docs:read"], "projects": ["secret-ops"]},
+            cookies=alice_cookies, csrf=alice_csrf,
+        )
+        self.assertEqual(st, 400)
+
+        # Admin mints a token confined strictly to `public-guides`.
+        st, raw, _, _ = self._req(
+            "POST", "/api/auth/tokens",
+            body={"name": "Guides Agent", "scopes": ["docs:read", "docs:write"], "projects": ["public-guides"]},
+            cookies=adm_cookies, csrf=adm_csrf,
+        )
+        self.assertEqual(st, 201, raw.decode("utf-8", "replace"))
+        created = json.loads(raw)
+        bearer = created["token"]
+        self.assertEqual(created["record"]["projects"], ["public-guides"])
+
+        def mcp_call(tool_name, arguments=None):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.request(
+                    "POST", "/mcp",
+                    body=json.dumps({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": arguments or {}},
+                    }).encode("utf-8"),
+                    headers={
+                        "Authorization": "Bearer " + bearer,
+                        "Content-Type": "application/json",
+                    },
+                )
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read().decode("utf-8"))["result"]
+            finally:
+                conn.close()
+
+        # list_projects reveals ONLY `public-guides` (never `default` or `secret-ops`).
+        st, res = mcp_call("list_projects")
+        self.assertEqual(st, 200)
+        self.assertFalse(res.get("isError"))
+        self.assertEqual([p["name"] for p in res["structuredContent"]["projects"]], ["public-guides"])
+
+        # Omitting `project` defaults cleanly to the token's permitted project (`public-guides`).
+        st, res = mcp_call("list_tree", {"path": ""})
+        self.assertEqual(st, 200)
+        self.assertFalse(res.get("isError"), res)
+        self.assertIn("public-guides", res["structuredContent"]["folders"])
+
+        # Reading `public-guides/overview` succeeds; reading other projects is blocked (403).
+        st, res = mcp_call("read_doc", {"id": "public-guides/overview"})
+        self.assertEqual(st, 200)
+        self.assertFalse(res.get("isError"), res)
+
+        for forbidden_id in ("Docs/overview", "secret-ops/overview"):
+            st, res = mcp_call("read_doc", {"id": forbidden_id})
+            self.assertEqual(st, 200)
+            self.assertTrue(res.get("isError"), f"expected denial for {forbidden_id}")
+            self.assertEqual(json.loads(res["content"][0]["text"])["status"], 403)
 
 
 if __name__ == "__main__":

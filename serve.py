@@ -1245,11 +1245,22 @@ class DocHandler(BaseHTTPRequestHandler):
             if not self.principal.authenticated:
                 return self._json(401, {"error": "Sign in first."})
             owner = None if self.principal.admin else self.principal.username
+            root_cfg = type(self).config
+            avail_projects = [
+                {
+                    "name": p["name"],
+                    "title": p.get("title") or p["name"],
+                    "sources": [s["name"] for s in p.get("sources") or ()],
+                }
+                for p in (root_cfg.get("projects") or ())
+                if self._project_visible_to_caller(p)
+            ]
             return self._json(200, {
                 "tokens": self.tokens.list_tokens(owner=owner),
                 "allScopes": list(webdoc_tokens.ALL_SCOPES),
                 "maxDays": cfg.max_token_days,
                 "mcpEnabled": bool((self.config.get("mcp") or {}).get("enabled")),
+                "projects": avail_projects,
             })
         return self._json(404, {"error": "unknown auth endpoint"})
 

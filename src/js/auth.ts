@@ -40,11 +40,18 @@ export interface ApiTokenRecord {
   lastUsedAt: string;
 }
 
+export interface TokenProjectOption {
+  name: string;
+  title: string;
+  sources: string[];
+}
+
 export interface TokensResponse {
   tokens: ApiTokenRecord[];
   allScopes: string[];
   maxDays: number;
   mcpEnabled: boolean;
+  projects?: TokenProjectOption[];
 }
 
 export interface AuthPolicy {

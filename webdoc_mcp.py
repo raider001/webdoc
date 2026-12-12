@@ -428,8 +428,11 @@ def _select_mcp_project(handler, token, requested_project=None, source_hint=None
         project = next((p for p in projects if p["name"] == requested_project), None)
         if not project or (owner and owner is not project):
             return False, "unknown project or source outside project"
+    elif owner is not None:
+        project = owner
     else:
-        project = owner or projects[0]
+        # When no project is specified, prefer the first project permitted by the token.
+        project = next((p for p in projects if token.allows_project(p["name"])), projects[0])
     if not token.allows_project(project["name"]):
         return False, "token is not permitted to access project '%s'" % project["name"]
     handler.project = project
@@ -572,9 +575,12 @@ def _dispatch_tool(handler, token, name, args):
 
     if name == "list_projects":
         root_cfg = type(handler).config
+        vis_fn = getattr(handler, "_project_visible_to_caller", None)
         out = []
         for p in (root_cfg.get("projects") or []):
             if not token.allows_project(p["name"]):
+                continue
+            if callable(vis_fn) and not vis_fn(p):
                 continue
             out.append({
                 "name": p["name"],

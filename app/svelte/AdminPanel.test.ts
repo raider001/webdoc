@@ -724,4 +724,72 @@ describe('AdminPanel enriched Console', () => {
     expect(buttons.some(t => /admin console/i.test(t))).toBe(false);
     expect(buttons).toContain('Sign out');
   });
+
+  it('lets users scope new MCP tokens by project in AccountPanel', async () => {
+    mockAuthState.user = {
+      username: 'root',
+      displayName: 'Root Admin',
+      groups: ['admins'],
+      admin: true,
+      authenticated: true,
+    };
+    mocks.listTokens.mockResolvedValue({
+      tokens: [
+        {
+          id: 'tok_1',
+          name: 'Existing Agent',
+          owner: 'root',
+          scopes: ['docs:read'],
+          projects: ['public-guides'],
+          sources: [],
+          pathPrefixes: [],
+          createdAt: '2026-12-12T00:00:00Z',
+          createdBy: 'root',
+          expiresAt: '2027-01-11T00:00:00Z',
+          expired: false,
+          revoked: false,
+          lastUsedAt: '',
+        },
+      ],
+      allScopes: ['docs:read', 'docs:write'],
+      maxDays: 90,
+      mcpEnabled: true,
+      projects: [
+        { name: 'default', title: 'Platform Docs', sources: ['Docs'] },
+        { name: 'public-guides', title: 'Public Guides', sources: ['public-guides'] },
+      ],
+    });
+    mocks.createToken.mockResolvedValue({ ok: true, token: 'wdt_test_secret' });
+    notifyAuth();
+
+    const { container } = render(AccountPanel, {
+      props: {
+        onClose: vi.fn(),
+        onSignOut: vi.fn(),
+      },
+    });
+    await flushUi();
+
+    expect(container.textContent).toContain('Projects: Public Guides');
+
+    const labelInput = container.querySelector<HTMLInputElement>('input[placeholder="e.g. Claude Desktop"]')!;
+    labelInput.value = 'Docs Agent';
+    labelInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const projCheckbox = [...container.querySelectorAll<HTMLLabelElement>('.auth-project-item')]
+      .find(l => l.textContent?.includes('Public Guides'))!
+      .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    projCheckbox.checked = true;
+    projCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    const tokenForm = labelInput.closest('form')!;
+    tokenForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushUi();
+
+    expect(mocks.createToken).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'Docs Agent',
+      projects: ['public-guides'],
+    }));
+  });
 });

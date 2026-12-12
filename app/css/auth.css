@@ -280,6 +280,30 @@ body.has-auth-dock .editor-meta { padding-bottom: 76px; }
 }
 .auth-scope-list { display: flex; flex-wrap: wrap; gap: 8px 12px; margin: 4px 0; }
 .auth-scope-item { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; cursor: pointer; }
+.auth-field-label { font-size: 12px; font-weight: 600; color: var(--muted); }
+.auth-field-hint { margin: 0 0 4px; font-size: 12px; color: var(--muted); line-height: 1.4; }
+.auth-project-list {
+  display: flex; flex-wrap: wrap; gap: 8px;
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-2);
+}
+.auth-project-item {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 9px; border-radius: 7px; border: 1px solid var(--border);
+  background: var(--bg); font-size: 12.5px; cursor: pointer;
+}
+.auth-project-item:hover { border-color: var(--accent); }
+.auth-project-slug { font-size: 11px; color: var(--muted); }
+.auth-advanced {
+  margin: 4px 0 10px; padding: 6px 10px; border: 1px dashed var(--border);
+  border-radius: 8px; background: var(--surface-2);
+}
+.auth-advanced summary {
+  cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted);
+  user-select: none;
+}
+.auth-advanced[open] summary { margin-bottom: 8px; color: var(--text); }
+.auth-advanced .modal-field { margin-bottom: 4px; }
 .auth-minted-box {
   padding: 10px 12px; border-radius: 8px; background: var(--surface-2);
   border: 1px solid var(--accent); margin: 6px 0;
