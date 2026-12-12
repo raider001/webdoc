@@ -23,12 +23,12 @@ it.each([true, false])('boots the real two-project start page and menu with read
   document.body.innerHTML = shell.body.innerHTML;
   const projects = [
     { name: 'LM', title: 'LM', defaultDoc: 'LM/overview', sources: ['LM'] },
-    { name: 'FAF-CLONE', title: 'FAF Clone', defaultDoc: 'FAF-CLONE/overview', sources: ['FAF-CLONE'] },
+    { name: 'BETA-DOCS', title: 'Beta Docs', defaultDoc: 'BETA-DOCS/overview', sources: ['BETA-DOCS'] },
   ];
   const fetcher = vi.fn(async (input: string) => {
     const url = new URL(input, location.origin);
     let body;
-    if (url.pathname === '/site.json') body = { siteTitle: 'Kalynx', project: 'LM', projects, readOnly,
+    if (url.pathname === '/site.json') body = { siteTitle: 'Acme Docs', project: 'LM', projects, readOnly,
       defaultDoc: 'LM/overview', sources: [{ name: 'LM', url: '/docs/LM/' }] };
     else if (url.pathname === '/api/auth/me') body = { auth: { enabled: false }, canWrite: !readOnly };
     else if (url.pathname === '/api/index/status') body = { state: 'ready', docs: url.searchParams.get('project') === 'LM' ? 2 : 1 };
@@ -39,13 +39,13 @@ it.each([true, false])('boots the real two-project start page and menu with read
   await import('/js/main.js');
   await vi.waitFor(() => expect(document.body.getAttribute('data-app-ready')).toBe('1'));
   await vi.waitFor(() => expect([...document.querySelectorAll('.project-page-count')].map(el => el.textContent)).toEqual(['2 pages', '1 page']));
-  expect(document.querySelector('h1')?.textContent).toBe('Kalynx');
+  expect(document.querySelector('h1')?.textContent).toBe('Acme Docs');
   expect([...document.querySelectorAll<HTMLAnchorElement>('.project-card')].map(el => el.getAttribute('href'))).toEqual([
-    location.origin + '/?project=LM#/LM/overview', location.origin + '/?project=FAF-CLONE#/FAF-CLONE/overview',
+    location.origin + '/?project=LM#/LM/overview', location.origin + '/?project=BETA-DOCS#/BETA-DOCS/overview',
   ]);
   const button = document.querySelector<HTMLButtonElement>('#brand')!;
   button.click();
-  expect([...document.querySelectorAll('[role=menuitem]')].map(el => el.textContent)).toEqual(['LM', 'FAF Clone', 'All projectsCurrent']);
+  expect([...document.querySelectorAll('[role=menuitem]')].map(el => el.textContent)).toEqual(['LM', 'Beta Docs', 'All projectsCurrent']);
   document.querySelector<HTMLElement>('[role=menuitem]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   expect(document.activeElement).toBe(button);
   expect(authoring.imports).toBe(readOnly ? 0 : 1);

@@ -20,6 +20,16 @@ __pycache__/
 # default location for config.json's auth.usersFile.
 .webdoc-auth/
 
+# Local secrets, deployment state, and editor/manual backups.
+.env
+.env.*
+!.env.example
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
+deploy/data/
+*.bak*
+
 # Node tooling. The SERVER stays Python-stdlib-only; these are build-time only.
 node_modules/
 *.tsbuildinfo
@@ -55,6 +65,8 @@ app/thirdpartyrenderer/software-design.js
 app/thirdpartyrenderer/software-design.d.ts
 app/thirdpartyrenderer/model-viewer.js
 app/thirdpartyrenderer/model-viewer.d.ts
+app/thirdpartyrenderer/music-player.js
+app/thirdpartyrenderer/music-player.d.ts
 # model-viewer's helper modules compile here too; its stylesheet is hand-written
 # and stays tracked.
 app/thirdpartyrenderer/model-viewer/*.js

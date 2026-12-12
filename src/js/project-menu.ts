@@ -6,8 +6,21 @@ export function setupProjectMenu(site: SiteConfig, guard: () => Promise<boolean>
   const menu = document.getElementById('projectMenu')!;
   const projects = site.projects || [];
   const current = site.startPage ? null : site.project || null;
-  const title = projects.find(p => p.name === current)?.title || site.siteTitle || 'Documentation';
-  button.textContent = title;
+  const title = projects.find(p => p.name === current)?.title || site.siteTitle || 'WebDocs';
+  if (site.brand?.logoUrl) {
+    button.classList.add('has-logo');
+    const img = document.createElement('img');
+    img.className = 'brand-logo';
+    img.src = site.brand.logoUrl;
+    img.alt = site.brand.logoAlt || title;
+    const label = document.createElement('span');
+    label.className = 'brand-label';
+    label.textContent = title;
+    button.replaceChildren(img, label);
+  } else {
+    button.classList.remove('has-logo');
+    button.textContent = title;
+  }
   button.title = title + ' — switch project';
   button.setAttribute('aria-label', title + ' — switch project');
   const close = (restore = true) => {

@@ -27,7 +27,7 @@ import { createIndexWatcher } from './index-watch.js';
 import { fetchFolder } from './folders.js';
 import { showFolderPage } from './folder-view.js';
 
-import type { Doc, RestrictedDetail, SourceConfig } from './catalog.js';
+import type { Doc, RestrictedDetail, SiteConfig, SourceConfig } from './catalog.js';
 import type { CoverageResults } from './coverage.js';
 import type { TestCaseEntry } from './requirements.js';
 import type { SearchResult } from './search.js';
@@ -649,6 +649,31 @@ function assertOverlayIds(): void {
   throw err;
 }
 
+function applySiteBranding(site: SiteConfig): void {
+  try {
+    const stored = localStorage.getItem('wd-theme');
+    if (!stored && (site.theme === 'light' || site.theme === 'dark')) {
+      document.documentElement.setAttribute('data-theme', site.theme);
+    }
+  } catch { /* storage blocked */ }
+  const brand = site.brand;
+  if (!brand || !document.head) return;
+  if (brand.hasCss && !document.head.querySelector('link[data-wd-brand-css]')) {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = '/brand.css';
+    link.setAttribute('data-wd-brand-css', '1');
+    document.head.appendChild(link);
+  }
+  if (brand.hasFavicon && !document.head.querySelector('link[data-wd-brand-icon]')) {
+    const icon = document.createElement('link');
+    icon.rel = 'icon';
+    icon.href = '/favicon.ico';
+    icon.setAttribute('data-wd-brand-icon', '1');
+    document.head.appendChild(icon);
+  }
+}
+
 // ---- Boot -----------------------------------------------------------------
 /**
  * Application entry point: wires theme/drawer/search/graph/coverage/authoring,
@@ -676,6 +701,7 @@ async function boot(): Promise<void> {
   } catch (e) {
     return showError('Could not reach the server config. Is serve.py running? (' + errorMessage(e) + ')');
   }
+  applySiteBranding(state.site);
   setReadOnly(!!state.site.readOnly);
   if (!state.site.readOnly) {
     const authoring = await import('./authoring.js');

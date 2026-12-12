@@ -1423,7 +1423,7 @@ ANONYMOUS = Principal()
 class AuthConfig:
     """The parsed `auth` block of config.json."""
 
-    def __init__(self, raw, here, served_over_https=False):
+    def __init__(self, raw, here, served_over_https=False, default_totp_issuer="WebDocs"):
         raw = raw if isinstance(raw, dict) else {}
         self.enabled = bool(raw.get("enabled", False))
         self.allow_registration = bool(raw.get("allowRegistration", False))
@@ -1440,11 +1440,12 @@ class AuthConfig:
         if totp_policy not in ("off", "optional", "admins", "required"):
             raise ValueError("auth.totp must be off, optional, admins, or required")
         self.totp_policy = totp_policy
-        self.totp_issuer = str(raw.get("totpIssuer") or "WebDocs").strip()[:48] or "WebDocs"
+        default_issuer = str(default_totp_issuer or "WebDocs").strip()[:48] or "WebDocs"
+        self.totp_issuer = str(raw.get("totpIssuer") or default_issuer).strip()[:48] or "WebDocs"
         self.otp_ttl_seconds = _clamp_int(raw.get("otpTtlSeconds", 600), 60, 1800)
         self.otp_cooldown_seconds = _clamp_int(raw.get("otpCooldownSeconds", 60), 5, 600)
         self.otp_digits = _clamp_int(raw.get("otpDigits", 8), 6, 10)
-        self.smtp = webdoc_mail.SmtpConfig(raw.get("smtp"), here)
+        self.smtp = webdoc_mail.SmtpConfig(raw.get("smtp"), here, default_from_name=default_issuer)
 
         self.auth_key_env = str(raw.get("authKeyEnv") or "WEBDOC_AUTH_KEY").strip()
         self.admin_groups = normalize_groups(raw.get("adminGroups") or ["admins"])

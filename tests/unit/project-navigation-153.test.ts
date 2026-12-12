@@ -9,7 +9,7 @@ const projects = [
   { name: 'one', title: 'First project', description: 'Project details', defaultDoc: 'A/home', sources: ['A'] },
   { name: 'two', title: 'Second project', defaultDoc: 'B/start', sources: ['B'] },
 ];
-const site: SiteConfig = { siteTitle: 'Kalynx', project: 'one', projects,
+const site: SiteConfig = { siteTitle: 'Acme Docs', project: 'one', projects,
   defaultDoc: 'A/home', sources: [{ name: 'A', url: '/docs/A/' }] };
 
 afterEach(() => {
@@ -135,10 +135,10 @@ describe('project menu', () => {
 it('renders safe project cards with optional descriptions, counts and default links', async () => {
   document.body.innerHTML = '<main id="content"></main>';
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ state: 'ready', docs: 1 }))));
-  renderProjectStart({ ...site, siteTitle: '<Kalynx>' });
+  renderProjectStart({ ...site, siteTitle: '<Acme Docs>' });
   await vi.waitFor(() => expect(document.querySelector('.project-page-count')?.textContent).toBe('1 page'));
-  expect(document.title).toBe('<Kalynx>');
-  expect(document.querySelector('h1')?.textContent).toBe('<Kalynx>');
+  expect(document.title).toBe('<Acme Docs>');
+  expect(document.querySelector('h1')?.textContent).toBe('<Acme Docs>');
   expect(document.querySelectorAll('.project-card')).toHaveLength(2);
   expect(document.querySelectorAll('.project-description')).toHaveLength(1);
   expect(document.querySelector('.project-card')?.getAttribute('href')).toContain('?project=one#/A/home');

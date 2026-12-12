@@ -235,6 +235,19 @@
     await handleUsersChanged();
   }
 
+  async function handleUserResetTotp(username: string): Promise<void> {
+    accountsMsg = '';
+    const r = await adminUser('reset-totp', { username });
+    if (!r.ok) {
+      accountsMsgKind = 'is-error';
+      accountsMsg = r.error || 'Could not reset 2FA.';
+      return;
+    }
+    accountsMsgKind = 'is-ok';
+    accountsMsg = 'Reset 2FA for @' + username + '.';
+    await handleUsersChanged();
+  }
+
   async function handleUserDelete(username: string): Promise<void> {
     accountsMsg = '';
     const r = await adminUser('delete', { username });
@@ -434,6 +447,7 @@
                 {user}
                 groups={usersData.groups}
                 onUpdate={patch => handleUserUpdate(user.username, patch)}
+                onResetTotp={() => handleUserResetTotp(user.username)}
                 onDelete={() => handleUserDelete(user.username)}
               />
             {:else}

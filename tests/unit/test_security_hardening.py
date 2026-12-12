@@ -1154,6 +1154,71 @@ class TestHttpSecurityHardening(unittest.TestCase):
             self.assertIn("#0f172a", bad_info["html"])
             self.assertIn("#38bdf8", bad_info["html"])
 
+    def test_config_relative_paths_branding_and_sensitive_dir_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            docs = root / "docs"
+            docs.mkdir()
+            (docs / "overview.md").write_text("# Overview\n", encoding="utf-8")
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+            (root / "logo.png").write_bytes(png_bytes)
+            ico_bytes = b"\x00\x00\x01\x00" + b"\x00" * 16
+            (root / "site.ico").write_bytes(ico_bytes)
+
+            cfg_path = root / "config.json"
+            cfg_path.write_text(json.dumps({
+                "siteTitle": "Acme Portal",
+                "sources": [{"name": "Docs", "path": "docs", "component": "AC"}],
+                "indexDir": "idx",
+                "brand": {
+                    "logoFile": "logo.png",
+                    "faviconFile": "site.ico",
+                    "accentColor": "#1d4ed8",
+                    "accentDark": "#60a5fa",
+                    "accentHover": "red; background:url(https://evil.example)",
+                },
+                "auth": {
+                    "enabled": True,
+                    "usersFile": "auth/users.json",
+                },
+            }), encoding="utf-8")
+            cfg = serve.load_config(str(cfg_path))
+            self.assertEqual(cfg["sources"][0]["path"], str(docs.resolve()))
+            self.assertEqual(cfg["projects"][0]["indexDir"], str((root / "idx").resolve()))
+            self.assertEqual(cfg["auth"].users_file, str((root / "auth" / "users.json").resolve()))
+            self.assertEqual(cfg["auth"].totp_issuer, "Acme Portal")
+            self.assertEqual(cfg["auth"].smtp.from_name, "Acme Portal")
+            self.assertIn("#1d4ed8", cfg["brand"]["css"])
+            self.assertIn("#60a5fa", cfg["brand"]["css"])
+            self.assertNotIn("evil.example", cfg["brand"]["css"])
+            self.assertEqual(serve._read_brand_asset(cfg["brand"]["logoFile"])[1], "image/png")
+            self.assertEqual(serve._read_brand_asset(cfg["brand"]["faviconFile"], allow_ico=True)[1], "image/x-icon")
+
+            # tokensFile, auditFile, and smtp.sinkFile overlapping a served source must be refused.
+            for key_name, key_val in (
+                ("tokensFile", "docs/tokens.json"),
+                ("auditFile", "docs/audit.jsonl"),
+            ):
+                bad_cfg = root / ("bad-" + key_name + ".json")
+                bad_cfg.write_text(json.dumps({
+                    "sources": [{"name": "Docs", "path": "docs", "component": "AC"}],
+                    "auth": {"enabled": True, "usersFile": "auth/users.json", key_name: key_val},
+                }), encoding="utf-8")
+                with self.assertRaises(SystemExit):
+                    serve.load_config(str(bad_cfg))
+
+            bad_sink = root / "bad-sink.json"
+            bad_sink.write_text(json.dumps({
+                "sources": [{"name": "Docs", "path": "docs", "component": "AC"}],
+                "auth": {
+                    "enabled": True,
+                    "usersFile": "auth/users.json",
+                    "smtp": {"sink": "file", "sinkFile": "docs/mail.log"},
+                },
+            }), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                serve.load_config(str(bad_sink))
+
 
 if __name__ == "__main__":
     unittest.main()

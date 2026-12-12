@@ -34,7 +34,7 @@ from playwright.sync_api import expect
 # The eight fixture documents, which are also the eight nodes of the map.
 #
 # The graph model comes from the SERVER index (GET /api/index/graph), whose edge
-# tuples are node INDEXES - so `dafu-was-here`'s deliberately dangling
+# tuples are node INDEXES - so `dangling-link`'s deliberately dangling
 # "Guides/no-such-document" reference is dropped before the client ever sees it,
 # and the map has no "missing" node. That is why this list is the whole corpus
 # and nothing more.
@@ -43,7 +43,7 @@ MAP_DOC_IDS = {
     "Guides/Verification",
     "Guides/concepts/graph-model",
     "Guides/concepts/metadata-tags",
-    "Guides/dafu-was-here",
+    "Guides/dangling-link",
     "Guides/getting-started",
     "Guides/markdown-kitchen-sink",
     "Guides/security-and-html",

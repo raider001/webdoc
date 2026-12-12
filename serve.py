@@ -173,9 +173,81 @@ def gzippable(ctype):
     return base.startswith("text/") or base in GZIP_TYPES
 
 
+def _sniff_brand_asset_mime(data, allow_ico=False):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if allow_ico and data.startswith(b"\x00\x00\x01\x00"):
+        return "image/x-icon"
+    if not allow_ico:
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+    return None
+
+
+def _read_brand_asset(path, allow_ico=False):
+    if not path:
+        return None, None
+    try:
+        st = os.stat(path)
+        if st.st_size <= 0 or st.st_size > webdoc_mail.MAX_BRAND_LOGO_BYTES:
+            return None, None
+        with open(path, "rb") as fh:
+            data = fh.read(webdoc_mail.MAX_BRAND_LOGO_BYTES + 1)
+        if len(data) > webdoc_mail.MAX_BRAND_LOGO_BYTES:
+            return None, None
+        ctype = _sniff_brand_asset_mime(data, allow_ico=allow_ico)
+        if not ctype:
+            return None, None
+        return data, ctype
+    except OSError:
+        return None, None
+
+
+def _parse_brand_config(raw, base_dir, site_title):
+    brand = raw if isinstance(raw, dict) else {}
+    logo_file = str(brand.get("logoFile") or "").strip()
+    favicon_file = str(brand.get("faviconFile") or "").strip()
+    accent = webdoc_mail._safe_hex(brand.get("accentColor"), "")
+    accent_hover = webdoc_mail._safe_hex(brand.get("accentHover"), "")
+    accent2 = webdoc_mail._safe_hex(brand.get("accent2"), "")
+    accent_dark = webdoc_mail._safe_hex(brand.get("accentDark"), "")
+    accent_dark_hover = webdoc_mail._safe_hex(brand.get("accentDarkHover"), "")
+    light_rules = []
+    if accent:
+        light_rules.append(f"--accent:{accent};--prereq:{accent};--focus-ring:{accent};")
+    if accent_hover:
+        light_rules.append(f"--accent-hover:{accent_hover};")
+    if accent2:
+        light_rules.append(f"--accent-2:{accent2};")
+    dark_rules = []
+    if accent_dark or accent:
+        dk = accent_dark or accent
+        dark_rules.append(f"--accent:{dk};--prereq:{dk};--focus-ring:{dk};")
+    if accent_dark_hover:
+        dark_rules.append(f"--accent-hover:{accent_dark_hover};")
+    css_parts = []
+    if light_rules:
+        css_parts.append(':root,:root[data-theme="light"]{' + "".join(light_rules) + '}')
+    if dark_rules:
+        css_parts.append(':root[data-theme="dark"]{' + "".join(dark_rules) + '}')
+    return {
+        "logoFile": os.path.abspath(os.path.join(base_dir, logo_file)) if logo_file else None,
+        "faviconFile": os.path.abspath(os.path.join(base_dir, favicon_file)) if favicon_file else None,
+        "logoAlt": webdoc_mail._safe_header(brand.get("logoAlt") or site_title, 80),
+        "tagline": webdoc_mail._safe_header(brand.get("tagline") or "", 120),
+        "css": "\n".join(css_parts),
+    }
+
+
 def load_config(path):
     with open(path, encoding="utf-8") as fh:
         cfg = json.load(fh)
+    config_dir = os.path.dirname(os.path.abspath(path))
+    site_title = str(cfg.get("siteTitle") or "WebDocs")
     hosts = cfg.get("allowedHosts")
     if hosts is not None and (not isinstance(hosts, list) or not hosts or any(
             not isinstance(h, str) or _normalize_authority(h) is None
@@ -184,14 +256,14 @@ def load_config(path):
     projects = cfg.get("projects")
     legacy = projects is None
     if legacy:
-        projects = [{"name": "default", "title": cfg.get("siteTitle", "Documentation"),
+        projects = [{"name": "default", "title": site_title,
                      "sources": cfg.get("sources", []), "defaultDoc": cfg.get("defaultDoc"),
                      "indexDir": cfg.get("indexDir")}]
     if not isinstance(projects, list) or not projects:
         raise SystemExit("config error: projects must be a non-empty list")
     projects = [dict(p) for p in projects]
     names, source_names, index_dirs = set(), set(), set()
-    base_index = os.environ.get("WEBDOC_INDEX_DIR") or cfg.get("indexDir") or os.path.join(HERE, ".webdoc-index")
+    base_index = os.environ.get("WEBDOC_INDEX_DIR") or cfg.get("indexDir") or os.path.join(config_dir, ".webdoc-index")
     for project in projects:
         name = project.get("name", "")
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name in names:
@@ -199,7 +271,7 @@ def load_config(path):
         names.add(name)
         project["title"] = project.get("title") or name
         index_dir = base_index if legacy else (os.path.join(base_index, name) if os.environ.get("WEBDOC_INDEX_DIR") else project.get("indexDir") or os.path.join(base_index, name))
-        project["indexDir"] = os.path.abspath(os.path.join(HERE, index_dir))
+        project["indexDir"] = os.path.abspath(os.path.join(config_dir, index_dir))
         key = os.path.normcase(os.path.realpath(project["indexDir"]))
         if key in index_dirs:
             raise SystemExit("config error: projects must have separate index locations")
@@ -211,7 +283,7 @@ def load_config(path):
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name in source_names:
             raise SystemExit("config error: invalid or duplicate source name: " + str(name))
         source_names.add(name)
-        folder = os.path.abspath(os.path.join(HERE, src["path"]))
+        folder = os.path.abspath(os.path.join(config_dir, src["path"]))
         if not os.path.isdir(folder):
             print(f"  ! source '{name}' path not found: {folder}")
         # A component id is required per source - it's the first segment of every
@@ -247,15 +319,19 @@ def load_config(path):
     served_over_https = bool(cfg.get("servedOverHttps", False))
     # Accounts + access groups. Absent or "enabled": false means no sign-in.
     try:
-        auth = webdoc_auth.AuthConfig(cfg.get("auth"), HERE, served_over_https=served_over_https)
+        auth = webdoc_auth.AuthConfig(
+            cfg.get("auth"), config_dir, served_over_https=served_over_https,
+            default_totp_issuer=site_title,
+        )
     except ValueError as exc:
         raise SystemExit("config error: " + str(exc))
+    brand = _parse_brand_config(cfg.get("brand"), config_dir, site_title)
     # Which meta relations an access lock is inherited along. "next" (Recommended
     # next) is the default; add "assumes" to follow prerequisite edges too.
     propagate_via = cfg.get("auth", {}).get("propagateVia") if isinstance(cfg.get("auth"), dict) else None
     if not isinstance(propagate_via, list):
         propagate_via = ["next"]
-    # The account file must never be reachable through a source mount, however the
+    # The account files must never be reachable through a source mount, however the
     # operator has arranged their folders.
     for sensitive_dir in {auth.auth_dir, os.path.dirname(auth.groups_file), os.path.dirname(auth.domains_file)}:
         if _within(sensitive_dir, APP_DIR) or _within(APP_DIR, sensitive_dir):
@@ -267,6 +343,18 @@ def load_config(path):
                 raise SystemExit(
                     "config error: the auth folder %s overlaps the source '%s' (%s); "
                     "move auth files outside every served source" % (sensitive_dir, src["name"], src["path"]))
+    for sensitive_file in [auth.tokens_file, auth.audit_file, auth.smtp.sink_file]:
+        if not sensitive_file:
+            continue
+        if _within(sensitive_file, APP_DIR):
+            raise SystemExit(
+                "config error: sensitive file %s sits inside the served app folder %s; "
+                "move it outside served directories" % (sensitive_file, APP_DIR))
+        for src in sources:
+            if _within(sensitive_file, src["path"]):
+                raise SystemExit(
+                    "config error: sensitive file %s sits inside source '%s' (%s); "
+                    "move it outside every served source" % (sensitive_file, src["name"], src["path"]))
     raw_mcp = cfg.get("mcp") if isinstance(cfg.get("mcp"), dict) else {}
     mcp_cfg = {
         "enabled": bool(raw_mcp.get("enabled", False)),
@@ -287,7 +375,8 @@ def load_config(path):
         "mcp": mcp_cfg,
         "projects": projects,
         "legacy": legacy,
-        "siteTitle": cfg.get("siteTitle", "Documentation"),
+        "siteTitle": site_title,
+        "brand": brand,
         "defaultDoc": cfg.get("defaultDoc"),
         "theme": cfg.get("theme", "auto"),
         "testResults": cfg.get("testResults"),
@@ -429,7 +518,7 @@ class DocHandler(BaseHTTPRequestHandler):
     # thread indefinitely, and enough of them would hold all of them.
     timeout = 30
 
-    server_version = "Kalynx"
+    server_version = "WebDocs"
 
     def version_string(self):
         return self.server_version
@@ -1739,9 +1828,22 @@ class DocHandler(BaseHTTPRequestHandler):
             return self._file(path)
         return self._reader_xml(path, name)
 
+    def _brand_public(self):
+        b = self.config.get("brand") or {}
+        has_logo = bool(b.get("logoFile") and _read_brand_asset(b.get("logoFile"))[0])
+        has_favicon = bool(b.get("faviconFile") and _read_brand_asset(b.get("faviconFile"), allow_ico=True)[0])
+        return {
+            "logoUrl": "/brand/logo" if has_logo else None,
+            "logoAlt": b.get("logoAlt") or self.config.get("siteTitle") or "WebDocs",
+            "tagline": b.get("tagline") or "",
+            "hasCss": bool(b.get("css")),
+            "hasFavicon": has_favicon,
+        }
+
     def _site_json(self):
         cfg = self.config
         readable = self._readable_site()
+        brand_pub = self._brand_public()
         if not readable:
             # F-06: On a private site before sign-in, expose ONLY the minimal policy
             # needed to render the sign-in screen - never internal projects, sources,
@@ -1749,6 +1851,7 @@ class DocHandler(BaseHTTPRequestHandler):
             return self._json(200, {
                 "readOnly": bool(cfg.get("readOnly", False)),
                 "siteTitle": cfg["siteTitle"],
+                "brand": brand_pub,
                 "defaultDoc": None,
                 "legacy": cfg.get("legacy", False),
                 "project": None,
@@ -1763,6 +1866,7 @@ class DocHandler(BaseHTTPRequestHandler):
         self._json(200, {
             "readOnly": bool(cfg.get("readOnly", False)),
             "siteTitle": cfg["siteTitle"],
+            "brand": brand_pub,
             "defaultDoc": cfg["defaultDoc"],
             "legacy": cfg.get("legacy", False),
             "project": getattr(self, "project", {}).get("name"),
@@ -2247,6 +2351,20 @@ class DocHandler(BaseHTTPRequestHandler):
             return self._runs_get(path)
         if path == "/site.json":
             return self._site_json()
+        if path == "/brand.css":
+            css = (self.config.get("brand") or {}).get("css") or ""
+            return self._send(200, css.encode("utf-8"), "text/css; charset=utf-8", [("Cache-Control", "no-cache")])
+        if path == "/brand/logo":
+            logo_file = (self.config.get("brand") or {}).get("logoFile")
+            data, ctype = _read_brand_asset(logo_file)
+            if not data:
+                return self._json(404, {"error": "not found"})
+            return self._send(200, data, ctype, [("Cache-Control", "public, max-age=300")])
+        if path == "/favicon.ico":
+            fav_file = (self.config.get("brand") or {}).get("faviconFile")
+            data, ctype = _read_brand_asset(fav_file, allow_ico=True)
+            if data:
+                return self._send(200, data, ctype, [("Cache-Control", "public, max-age=300")])
         if path == "/api/admin/docs":
             return self._admin_docs_get()
         if path == "/api/admin/groups":
@@ -2795,6 +2913,13 @@ def setup_auth(cfg, host):
         print("        ! bound to %s over plain HTTP: credentials and session cookies travel in the clear."
               % host)
         print("          Put this behind HTTPS and set servedOverHttps: true and auth.cookieSecure: true.")
+    if auth.totp_policy != "off" and not auth.secret_key():
+        print("        ! TOTP is enabled without %s: TOTP secrets are stored unencrypted in users.json."
+              % (auth.auth_key_env or "WEBDOC_AUTH_KEY"))
+    if auth.login_mode in ("email_otp", "both") and auth.smtp.sink == "smtp" and auth.smtp.host:
+        if auth.smtp.from_addr.lower().endswith("@localhost"):
+            print("        ! auth.smtp.from is %s: set a real sender domain for external SMTP relays."
+                  % auth.smtp.from_addr)
 
 
 # Renderer plugins whose bring-your-own library styles itself inline. The
@@ -2869,7 +2994,7 @@ def main():
     import sys
     sys.modules.setdefault("serve", sys.modules[__name__])
     ap = argparse.ArgumentParser(description="Web Document Tool static server")
-    ap.add_argument("--config", default=os.path.join(HERE, "config.json"))
+    ap.add_argument("--config", default=os.environ.get("WEBDOC_CONFIG") or os.path.join(HERE, "config.json"))
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--read-only", action="store_true")

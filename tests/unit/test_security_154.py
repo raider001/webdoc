@@ -306,7 +306,7 @@ class SecurityReplays(unittest.TestCase):
         code,raw,headers=f.request('PUT','/docs/Open/overview.md/x.md',b'# Attack',{'Origin':f.origin})
         self.assertEqual(code,500); self.assertEqual(json.loads(raw),{'error':'request failed'})
         self.assertNotIn(b'WinError',raw); self.assertNotIn(str(f.home).encode(),raw)
-        self.assertEqual(headers['Server'],'Kalynx')
+        self.assertEqual(headers['Server'],'WebDocs')
 
     def test_F8_F9_excluded_and_dot_components_are_never_read_written_or_listed(self):
         f=self.fixture()

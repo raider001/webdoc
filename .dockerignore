@@ -6,10 +6,13 @@ node_modules
 .webdoc-index-*
 tests
 deploy
+.claude
+.env
+.env.*
 *.pyc
 __pycache__
 *.bak
-*.bak.*
+*.bak*
 app/dev
 app/build
 app/js

@@ -36,8 +36,8 @@ Restart the server. It prints what it has done, so you never have to read the
 code to find out how exposed you are:
 
 ```text
-  auth: ENABLED - 0 account(s), registration closed
-        accounts: C:\...\.webdoc-auth\users.json
+  auth: ENABLED - 0 account(s), mode=password, totp=optional, registration closed
+        accounts: /path/to/.webdoc-auth/users.json
         groups:   admins, ops, staff
         create the first administrator with bootstrap_admin.py
 ```
@@ -46,7 +46,7 @@ code to find out how exposed you are:
 
 Stop the server and run this explicit local command from the application folder:
 
-```powershell
+```bash
 python -B bootstrap_admin.py --config config.json --username admin
 ```
 
@@ -154,7 +154,7 @@ the moment it is reachable from elsewhere:
   generous burst headroom (`rate=60r/s`, `burst=200 nodelay`) — WebDocs loads
   its native ES modules in parallel on cold page loads. See
   `deploy/nginx.conf.example`.
-- **Set `WEBDOC_AUTH_KEY` when using TOTP 2FA (`"totp": "admins"` or `"all"`).**
+- **Set `WEBDOC_AUTH_KEY` when using TOTP 2FA (`"totp": "optional"`, `"admins"`, or `"required"`).**
   Providing a 32-byte random secret in the server environment encrypts stored
   TOTP secrets at rest inside `users.json`. Enrollment QR codes are rendered
   locally in the browser with no third-party QR service.

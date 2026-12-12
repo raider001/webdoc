@@ -5,7 +5,8 @@
 #      allowedHosts, auth.smtp, auth.trustedProxies (include the Docker bridge
 #      gateway IP if Caddy/Nginx runs on the host, or attach your proxy to
 #      webdoc_internal), and sources.
-#   2. Create a .env file (chmod 600) next to this compose file:
+#   2. Copy deploy/.env.example -> deploy/.env (chmod 600) and set secrets:
+#        cp deploy/.env.example deploy/.env && chmod 600 deploy/.env
 #        WEBDOC_AUTH_KEY=<openssl rand -hex 32>
 #        WEBDOC_SMTP_PASSWORD=<your-smtp-password-or-leave-blank-for-local-relay>
 #   3. Create persistent directories owned by UID/GID 10001:

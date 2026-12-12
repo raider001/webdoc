@@ -8,6 +8,7 @@ Usage:
     python -B manage_tokens.py --config config.json reset-totp --username alice
 """
 import argparse
+import os
 import sys
 
 from serve import load_config
@@ -17,7 +18,8 @@ import webdoc_tokens
 
 def main():
     parser = argparse.ArgumentParser(description="Manage WebDocs API/MCP tokens and emergency 2FA resets")
-    parser.add_argument("--config", required=True, help="Path to config.json")
+    parser.add_argument("--config", default=os.environ.get("WEBDOC_CONFIG"),
+                        help="Path to config.json (or set WEBDOC_CONFIG)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_create = sub.add_parser("create", help="Create a scoped MCP Bearer token")
@@ -39,6 +41,8 @@ def main():
     p_reset.add_argument("--username", required=True)
 
     args = parser.parse_args()
+    if not args.config:
+        parser.error("--config is required (or set WEBDOC_CONFIG)")
     cfg = load_config(args.config)["auth"]
     users = webdoc_auth.UserStore(cfg.users_file, cfg.pbkdf2_iterations, secret_key=cfg.secret_key())
     tokens = webdoc_tokens.TokenStore(cfg.tokens_file, max_days=cfg.max_token_days)

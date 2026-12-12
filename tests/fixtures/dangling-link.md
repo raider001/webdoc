@@ -1,13 +1,13 @@
 <!--meta
 {
-  "title": "Dafu Was Here",
+  "title": "Dangling Link Fixture",
   "description": "Fixture with a deliberately dangling Recommended-next reference.",
   "assumes": [],
   "next": ["Guides/no-such-document"]
 }
 -->
 
-# Dafu Was Here
+# Dangling Link Fixture
 
 A TEST FIXTURE. Its `next` entry points at `Guides/no-such-document`, which does
 not exist and never will.

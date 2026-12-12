@@ -329,9 +329,10 @@ export async function disableTotp(code: string): Promise<AuthReply> {
   return r;
 }
 
-export async function register(username: string, password: string, displayName: string): Promise<AuthReply> {
-  const r = await postAuth('/api/auth/register',
-    { username: username, password: password, displayName: displayName });
+export async function register(username: string, password: string, displayName: string, email?: string): Promise<AuthReply> {
+  const body: Record<string, string> = { username: username, password: password, displayName: displayName };
+  if (email) body.email = email;
+  const r = await postAuth('/api/auth/register', body);
   // 202 means the account exists but an administrator must approve it - there is
   // no session yet, so do NOT reload identity and bounce them into the app.
   if (r.ok && !r.pendingApproval) await loadAuth();
@@ -552,7 +553,7 @@ export async function listUsers(): Promise<UsersResponse | null> {
 }
 
 /**
- * @param action - 'create' | 'update' | 'delete' | 'reset-password'
+ * @param action - 'create' | 'update' | 'delete' | 'reset-password' | 'reset-totp'
  */
 export function adminUser(action: string, payload: Record<string, unknown>): Promise<AuthReply> {
   return postAuth('/api/auth/users/' + action, payload);

@@ -38,25 +38,24 @@ The fields:
 
 | Field | Type | Default | Meaning |
 | ----- | ---- | ------- | ------- |
-| `siteTitle` | string | `"Documentation"` | The site name, shown on the start page and its browser tab. Within a project, the header shows the project's title. |
-| `sources` | object[] | `[]` | The library: one entry per mounted folder of documents (see below). |
+| `siteTitle` | string | `"WebDocs"` | The site name, shown on the start page, browser tab, and as the default `auth.totpIssuer` / `auth.smtp.fromName`. Within a project, the header shows the project's title. |
+| `brand` | object | — | Optional Web UI white-labeling: `logoFile` (PNG/JPEG/GIF/WebP served at `/brand/logo`), `faviconFile` (ICO/PNG served at `/favicon.ico`), `logoAlt`, `tagline`, and hex accent tokens (`accentColor`, `accentHover`, `accent2`, `accentDark`, `accentDarkHover`) served via CSP-safe `/brand.css`. |
+| `sources` | object[] | `[]` | The library: one entry per mounted folder of documents (see below). Relative paths resolve against the directory containing `config.json`. |
 | `defaultDoc` | string | — | The document id opened when no deep-link is present. |
-| `theme` | string | `"auto"` | Passed through into `/site.json` but **not currently read** by the browser, so it has no effect on the rendered theme. The live theme is `light` or `dark`, chosen from `localStorage["wd-theme"]` (the reader's remembered choice) or, when nothing is stored, the OS `prefers-color-scheme`. |
+| `theme` | string | `"auto"` | Initial theme fallback (`"light"`, `"dark"`, or `"auto"`). Used when the reader has not yet picked a preference in `localStorage["wd-theme"]`; `"auto"` follows OS `prefers-color-scheme`. |
 | `plugins` | string[] | `[]` | Renderer plugins to enable for rich fenced blocks such as diagrams. Each name loads `app/thirdpartyrenderer/<name>.js`. See [Diagrams & renderer plugins](Docs/features/diagrams). Optional. |
 | `auth` | object | — | Accounts and access groups. Absent, or `"enabled": false`, leaves the server open exactly as it was before accounts existed. See [Accounts and access groups](#accounts-and-access-groups). |
+| `mcp` | object | — | Optional integrated Streamable HTTP MCP server at `POST /mcp` (`enabled`, `maxCallsPerMinute`, `maxWritesPerHour`, `maxDeletesPerHour`). Authenticated exclusively with scoped Bearer API tokens. |
 
 Automated test results are configured **per source** with a `testResults` field
 on each `sources` entry (see [Sources and components](#sources-and-components)); a
 top-level `testResults` key is honored only as a fallback for sources that omit
 their own.
 
-The `theme` field is currently **inert**: it is passed through into `/site.json`,
-but no client code reads it, so setting it in `config.json` has no effect on the
-rendered theme. The first-paint theme is resolved entirely in the browser from
-`localStorage["wd-theme"]` (the reader's remembered `light`/`dark` choice) or,
-when nothing is stored, the OS `prefers-color-scheme` — applied as the
-`data-theme` attribute on `<html>` before the page renders so there is no flash.
-See [Theming](Docs/design/theming) for how the full palette is resolved.
+When `theme` is `"light"` or `"dark"`, new visitors without a saved
+`localStorage["wd-theme"]` preference start in that theme; `"auto"` defers to
+the OS `prefers-color-scheme`. See [Theming](Docs/design/theming) for how the
+full palette is resolved.
 
 ## Projects
 
@@ -287,20 +286,25 @@ referenced by `adminGroups`, `defaultGroups`, `anonymousGroups`, `aclGroups`, or
 
 | Field | Type | Default | Meaning |
 | ----- | ---- | ------- | ------- |
-| `usersFile` | string | `.webdoc-auth/users.json` | The account file, relative to the project root. The server refuses to start if it sits inside a served source folder. Keep it out of version control. |
+| `usersFile` | string | `.webdoc-auth/users.json` | The account file, relative to the `config.json` directory. The server refuses to start if it sits inside a served source or app folder. Keep it out of version control. |
 | `groupsFile` | string | `.webdoc-auth/groups.json` | Dynamic group store merged with seed `groups` at runtime (created/updated via Admin Console without server restart). Keep outside served sources. |
 | `domainsFile` | string | `.webdoc-auth/domains.json` | Project, source, and folder domain ACLs plus delegated Domain Admin assignments. Kept outside served sources. |
 | `tokensFile` | string | `.webdoc-auth/tokens.json` | Scoped Bearer API/MCP tokens store (hashes only). Kept outside served sources. |
 | `auditFile` | string | `.webdoc-auth/audit.jsonl` | Append-only JSONL security audit log (auth events, admin doc/ACL changes, deletes, restores, token events). |
 | `auditLog` | bool | `true` | Enable JSONL security audit logging. |
+| `maxTokenDays` | int | `90` | Maximum lifetime (1–365 days) for newly minted API/MCP Bearer tokens. |
+| `authKeyEnv` | string | `"WEBDOC_AUTH_KEY"` | Environment variable holding the 32+ byte secret used to encrypt TOTP secrets at rest in `users.json`. |
 | `loginMode` | string | `"password"` | Sign-in method: `"password"`, `"email_otp"` (passwordless one-time email codes), or `"both"`. |
-| `totp` | string | `"off"` | TOTP 2FA policy: `"off"`, `"admins"` (mandatory for administrators), or `"all"`. Set `WEBDOC_AUTH_KEY` in the environment to encrypt TOTP secrets at rest. |
-| `totpIssuer` | string | `siteTitle` | Issuer label shown in authenticator apps during TOTP QR enrollment. |
-| `smtp` | object | — | Outbound mail settings for `email_otp` (`host`, `port`, `starttls`, `useSsl`, `username`, `passwordEnv`, `from`, `fromName`, or `sink: "console"` for local testing). Accepts an optional `brand` object (`logoFile` inline PNG/JPEG/GIF CID attachment, `logoUrl`, `logoAlt`, `logoWidth`, `siteUrl`, `tagline`, `footerNote`, `bgColor`, `cardColor`, `borderColor`, `textColor`, `mutedColor`, `accentColor`, `accentSecondary`) to style the multipart HTML sign-in email. |
-| `sessionIdleMinutes` | int | `480` | Idle timeout. |
-| `sessionMaxHours` | int | `720` | Absolute session lifetime. |
+| `totp` | string | `"optional"` | TOTP 2FA policy: `"off"`, `"optional"` (users may opt in), `"admins"` (mandatory for global and domain administrators), or `"required"` (mandatory for every account). Set `WEBDOC_AUTH_KEY` in the environment to encrypt TOTP secrets at rest. |
+| `totpIssuer` | string | `siteTitle` | Issuer label shown in authenticator apps during TOTP QR enrollment (defaults to `siteTitle`, or `"WebDocs"`). |
+| `otpTtlSeconds` | int | `600` | Email OTP code validity window (60–1800 seconds). |
+| `otpCooldownSeconds` | int | `60` | Minimum wait between Email OTP sends per address (5–600 seconds). |
+| `otpDigits` | int | `8` | Length of generated Email OTP codes (6–10 digits). |
+| `smtp` | object | — | Outbound mail settings for `email_otp` (`sink`: `"smtp"`/`"console"`/`"file"`/`"memory"`, `sinkFile`, `host`, `port`, `starttls`, `useSsl`, `allowInsecureRelay`, `username`, `passwordEnv`, `from`, `fromName`, `timeoutSec`). Accepts an optional `brand` object (`logoFile` inline PNG/JPEG/GIF CID attachment, `logoUrl`, `logoAlt`, `logoWidth`, `siteUrl`, `tagline`, `footerNote`, `bgColor`, `cardColor`, `borderColor`, `textColor`, `mutedColor`, `accentColor`, `accentSecondary`) to style the multipart HTML sign-in email. |
+| `sessionIdleMinutes` | int | `60` | Idle session timeout (5 to 43200 minutes). |
+| `sessionMaxHours` | int | `168` | Absolute session lifetime (1 to 8760 hours; default 7 days). |
 | `passwordMinLength` | int | `10` | Minimum password length (never below 8). |
-| `pbkdf2Iterations` | int | `210000` | PBKDF2-HMAC-SHA256 cost. Higher is stronger and slower; each sign-in pays it once. |
+| `pbkdf2Iterations` | int | `600000` | Fallback PBKDF2-HMAC-SHA256 cost (`scrypt` is preferred automatically when OpenSSL exposes it). |
 | `maxLoginFailures` | int | `8` | Failed sign-ins per account before a lockout. The per-address limit is six times this, so one person's typing cannot lock out a whole office. |
 | `lockoutSeconds` | int | `300` | How long a lockout lasts. |
 | `cookieSecure` | bool | `false` | Marks the session cookie `Secure`. **Set this true whenever the site is served over HTTPS.** |
@@ -318,7 +322,12 @@ signs everyone out — the safe default for a documentation server.
 | `readOnly` | `false` | Refuse every method except GET/HEAD with 405 before routing; omit mutation/registration and runner modules. Published in `site.json`; the browser omits all mutation controls. `--read-only` also enables it. With accounts enabled, public reading of unrestricted documents is enabled. |
 | `allowedHosts` | loopback names with the listening port | Exact authorities, e.g. `["docs.example:443"]`; IPv6 uses brackets. Configure the Host your reverse proxy forwards. Unknown or duplicated Hosts are refused before routing. |
 | `maxDocBodyBytes` | `2097152` | Document upload ceiling (2 MiB), configurable from 1 byte to 16 MiB. |
-| `servedOverHttps` | `false` | Explicit operator assurance that users access HTTPS; enables HSTS. Never inferred from an untrusted forwarded header. |
+| `maxImageBodyBytes` | `16777216` | Image upload ceiling (16 MiB), configurable from 1 KiB to 32 MiB. |
+| `maxSourceDiskBytes` | `536870912` | Per-source disk quota for browser/MCP writes (512 MiB; `0` disables). |
+| `maxRevisionsPerDoc` | `30` | Maximum `.webdoc-history/` revision snapshots retained per document (0–500). |
+| `maxWorkers` | `32` | Bounded HTTP worker thread pool size (4–256). |
+| `maxConnectionsPerIp` | `64` | Concurrent socket ceiling per client IP (4–512). |
+| `servedOverHttps` | `false` | Explicit operator assurance that users access HTTPS; enables HSTS and forces `auth.cookieSecure`. Never inferred from an untrusted forwarded header. |
 
 COOP, CORP and Permissions-Policy accompany the existing security headers. XML
 results shown to people without run rights omit runner text, paths and arbitrary
@@ -357,9 +366,10 @@ The command-line flags:
 
 | Flag | Default | Meaning |
 | ---- | ------- | ------- |
-| `--config` | `./config.json` | Path to the configuration file. |
+| `--config` | `$WEBDOC_CONFIG` or `./config.json` | Path to the configuration file (falls back to the `WEBDOC_CONFIG` environment variable). |
 | `--host` | `127.0.0.1` | Interface to bind. |
 | `--port` | `8000` | TCP port to listen on. |
+| `--read-only` | `false` | Force global read-only mode regardless of `config.json`. |
 
 On start it prints the site title and every mount, e.g.
 `mount /docs/Docs/  ->  <folder>`, then serves until interrupted with `Ctrl+C`.

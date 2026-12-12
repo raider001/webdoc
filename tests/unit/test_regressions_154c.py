@@ -173,7 +173,7 @@ class Regressions154C(unittest.TestCase):
                 response = self.root.request('GET', '/')
             self.assertEqual(response.status, expected)
             self.assertEqual(json.loads(response.body)['error'], 'request failed' if expected == 500 else 'request refused')
-            self.assertEqual(response.headers['Server'], 'Kalynx')
+            self.assertEqual(response.headers['Server'], 'WebDocs')
             self.assertNotIn(b'private', response.body)
             self.assertNotIn(b'WinError', response.body)
 

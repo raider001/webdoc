@@ -54,7 +54,7 @@ def projects_base_url():
             project['description'] = 'Setup and operation of Alpha.'
         projects.append(project)
     config = folder / 'config.json'
-    config.write_text(json.dumps(dict(siteTitle='Kalynx', projects=projects, watchIntervalSec=0)), encoding='utf-8')
+    config.write_text(json.dumps(dict(siteTitle='Acme Docs', projects=projects, watchIntervalSec=0)), encoding='utf-8')
     with (folder / 'server.log').open('w', encoding='utf-8') as log:
         proc = subprocess.Popen([sys.executable, '-B', str(ROOT / 'serve.py'), '--config', str(config),
                                  '--host', '127.0.0.1', '--port', str(port)], cwd=ROOT,
@@ -99,8 +99,8 @@ def ready(page, url='/'):
 
 def test_start_cards_open_defaults_and_history(page, projects_base_url):
     ready(page)
-    expect(page).to_have_title('Kalynx')
-    expect(page.locator('#content h1')).to_have_text('Kalynx')
+    expect(page).to_have_title('Acme Docs')
+    expect(page.locator('#content h1')).to_have_text('Acme Docs')
     expect(page.locator('.project-card')).to_have_count(2)
     alpha, beta = page.locator('.project-card').nth(0), page.locator('.project-card').nth(1)
     expect(alpha.locator('h2')).to_have_text('Alpha handbook')
@@ -116,7 +116,7 @@ def test_start_cards_open_defaults_and_history(page, projects_base_url):
     expect(page.locator('#brand')).to_have_text('Beta notes')
     expect(page.locator('#content h1')).to_contain_text('Beta notes welcome')
     page.go_back()
-    expect(page.locator('#content h1')).to_have_text('Kalynx')
+    expect(page.locator('#content h1')).to_have_text('Acme Docs')
     page.go_forward()
     expect(page.locator('#brand')).to_have_text('Beta notes')
 
@@ -167,7 +167,7 @@ def test_keyboard_menu_and_all_projects(page, projects_base_url):
     expect(menu.get_by_role('menuitem').last).to_be_focused()
     page.keyboard.press('Enter')
     expect(page).to_have_url(projects_base_url + '/')
-    expect(page).to_have_title('Kalynx')
+    expect(page).to_have_title('Acme Docs')
     expect(page.locator('.project-card')).to_have_count(2)
     page.locator('#brand').click()
     expect(page.locator('#projectMenu [aria-current=true]')).to_contain_text('All projects')
@@ -208,7 +208,7 @@ def test_edit_discard_guard_cancel_and_confirm(page, target, projects_base_url):
     expect(page.locator('.editor')).to_have_count(0)
     if target == 'All projects':
         expect(page.locator('.project-card')).to_have_count(2)
-        expect(page).to_have_title('Kalynx')
+        expect(page).to_have_title('Acme Docs')
     else:
         expect(page.locator('#brand')).to_have_text('Beta notes')
         expect(page.locator('#content h1')).to_contain_text('Beta notes welcome')

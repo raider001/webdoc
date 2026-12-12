@@ -203,4 +203,27 @@ describe('SignInWall', () => {
     await fireEvent.click(continueBtn);
     expect(onSignedIn).toHaveBeenCalledTimes(1);
   });
+
+  it('collects an email address without password when registering in email_otp mode', async () => {
+    auth.policy.loginMode = 'email_otp';
+    auth.policy.allowRegistration = true;
+    register.mockResolvedValue({ ok: true, pendingApproval: true, message: 'Awaiting approval.' });
+    const { container } = mountWall({ onSignedIn: vi.fn() });
+
+    const switchBtn = [...container.querySelectorAll<HTMLButtonElement>('button')]
+      .find(b => /create an account/i.test(b.textContent || ''))!;
+    await fireEvent.click(switchBtn);
+
+    const userInput = container.querySelector<HTMLInputElement>('input[autocomplete="username"]')!;
+    const emailInput = container.querySelector<HTMLInputElement>('input[type="email"]')!;
+    const passInput = container.querySelector<HTMLInputElement>('input[type="password"]');
+    expect(userInput).toBeTruthy();
+    expect(emailInput).toBeTruthy();
+    expect(passInput).toBeNull();
+
+    await fireEvent.input(userInput, { target: { value: 'alice' } });
+    await fireEvent.input(emailInput, { target: { value: 'alice@example.com' } });
+    await fireEvent.submit(container.querySelector('form')!);
+    expect(register).toHaveBeenCalledWith('alice', '', '', 'alice@example.com');
+  });
 });

@@ -51,6 +51,8 @@
   let codeBox: HTMLInputElement | undefined = $state();
 
   const registering = $derived(mode === 'register');
+  const registerEmailOnly = $derived(registering && authView.loginMode === 'email_otp');
+  const showRegisterEmail = $derived(registering && authView.loginMode !== 'password');
   const useEmailOtp = $derived(
     !registering && (
       authView.loginMode === 'email_otp'
@@ -73,7 +75,9 @@
               ? (useEmailOtp ? 'Enter your invited email address to receive a one-time sign-in code.' : '')
               : authView.requireApproval
                 ? 'New accounts must be approved by an administrator before they can sign in.'
-                : 'Passwords must be at least ' + authView.passwordMinLength + ' characters.');
+                : registerEmailOnly
+                  ? 'Enter a username and email address to create a passwordless account.'
+                  : 'Passwords must be at least ' + authView.passwordMinLength + ' characters.');
 
   $effect(() => {
     const t = window.setTimeout(() => {
@@ -195,7 +199,9 @@
 
     message = registering ? 'Creating your account…' : 'Signing in…';
     const result = registering
-      ? await authApi.register(username.trim(), password, display.trim())
+      ? (showRegisterEmail
+          ? await authApi.register(username.trim(), registerEmailOnly ? '' : password, display.trim(), email.trim())
+          : await authApi.register(username.trim(), password, display.trim()))
       : await authApi.signIn(username.trim(), password);
     busy = false;
 
@@ -279,17 +285,25 @@
             <label for="{uid}-user">Username</label>
             <input type="text" id="{uid}-user" autocomplete="username" required bind:value={username} bind:this={userBox} />
           </div>
-          <div class="modal-field">
-            <label for="{uid}-pass">Password</label>
-            <input
-              type="password"
-              id="{uid}-pass"
-              autocomplete={registering ? 'new-password' : 'current-password'}
-              required
-              bind:value={password}
-              bind:this={passBox}
-            />
-          </div>
+          {#if showRegisterEmail}
+            <div class="modal-field">
+              <label for="{uid}-reg-email">Email address{registerEmailOnly ? '' : ' (optional)'}</label>
+              <input type="email" id="{uid}-reg-email" autocomplete="email" required={registerEmailOnly} bind:value={email} />
+            </div>
+          {/if}
+          {#if !registerEmailOnly}
+            <div class="modal-field">
+              <label for="{uid}-pass">Password</label>
+              <input
+                type="password"
+                id="{uid}-pass"
+                autocomplete={registering ? 'new-password' : 'current-password'}
+                required
+                bind:value={password}
+                bind:this={passBox}
+              />
+            </div>
+          {/if}
           <div class="modal-field" hidden={!registering}>
             <label for="{uid}-name">Display name (optional)</label>
             <input type="text" id="{uid}-name" autocomplete="name" bind:value={display} />

@@ -83,13 +83,13 @@ per-section breakdown.
   `serve.py` running the product docs), the run **fails immediately with an
   explanation** rather than asserting fixture ids against the wrong corpus.
 
-## Setup (Windows, PowerShell)
+## Setup
 
-Run from the project root `C:\Users\panda\Web_Doc`:
+Run from the repository root:
 
-```powershell
+```bash
 # 1. install the dev dependencies (dev-only, isolated to these tests)
-python -m pip install -r tests\requirements-dev.txt
+python -m pip install -r tests/requirements-dev.txt
 
 # 2. download Playwright's own Chromium (no Node involved)
 python -m playwright install chromium
@@ -97,15 +97,15 @@ python -m playwright install chromium
 
 ## Run
 
-```powershell
+```bash
 # whole suite (conftest starts and stops the server for you)
 python -m pytest tests
 
 # see the TRUE CommonMark number and per-section gap printed live:
-python -m pytest tests\test_conformance.py -s
+python -m pytest tests/test_conformance.py -s
 
 # just the end-to-end UI tests
-python -m pytest tests\test_e2e.py
+python -m pytest tests/test_e2e.py
 
 # watch it happen in a visible browser
 python -m pytest tests --headed --slowmo 300
@@ -113,8 +113,8 @@ python -m pytest tests --headed --slowmo 300
 
 Optional JUnit report (the conformance figures are recorded as properties):
 
-```powershell
-python -m pytest tests --junitxml=tests\report.xml
+```bash
+python -m pytest tests --junitxml=tests/report.xml
 ```
 
 ## Notes
@@ -123,7 +123,7 @@ The built-module and Svelte widget/metadata regressions run with `npm run build`
 followed by `npm test`. Server extraction, duplicate relation rows and document
 ETag/access checks also have a stdlib-only suite:
 
-```powershell
+```bash
 python -m unittest discover -s tests/unit -p 'test_*.py'
 ```
 

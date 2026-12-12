@@ -31,7 +31,7 @@ DEFAULT_DOC = "Guides/getting-started"
 TOP_LEVEL_DOCS = [
     "Guides/Requirements",
     "Guides/Verification",
-    "Guides/dafu-was-here",
+    "Guides/dangling-link",
     "Guides/getting-started",
     "Guides/markdown-kitchen-sink",
     "Guides/security-and-html",
@@ -383,7 +383,7 @@ def test_dangling_footer_reference_still_links(page):
     affordance is ever reinstated, this test is the one that should fail and be
     rewritten - which is the whole point of asserting it rather than skipping.
     """
-    open_doc(page, "Guides/dafu-was-here")
+    open_doc(page, "Guides/dangling-link")
     foot_next = page.locator("#footNext")
     expect(foot_next).to_be_visible()
     link = foot_next.locator("a")

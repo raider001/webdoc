@@ -1,6 +1,7 @@
 """Offline, explicit first-administrator creation. Never exposed over HTTP."""
 import argparse
 import getpass
+import os
 from serve import load_config
 import webdoc_auth
 import webdoc_mail
@@ -8,12 +9,15 @@ import webdoc_mail
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--config', required=True)
+    parser.add_argument('--config', default=os.environ.get('WEBDOC_CONFIG'),
+                        help='Path to config.json (or set WEBDOC_CONFIG)')
     parser.add_argument('--username', required=True)
     parser.add_argument('--email', default='', help='Admin email (required for email_otp loginMode)')
     parser.add_argument('--passwordless', action='store_true',
                         help='Create account without a password (for email_otp loginMode)')
     args = parser.parse_args()
+    if not args.config:
+        parser.error('--config is required (or set WEBDOC_CONFIG)')
     cfg = load_config(args.config)['auth']
     store = webdoc_auth.UserStore(cfg.users_file, cfg.pbkdf2_iterations, secret_key=cfg.secret_key())
     if any(u['admin'] or cfg.is_admin_groups(u['groups']) for u in store.list_users()):

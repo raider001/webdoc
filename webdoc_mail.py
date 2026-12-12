@@ -70,7 +70,7 @@ def _safe_header(value, limit=200):
 class SmtpConfig:
     """Parsed `auth.smtp` configuration."""
 
-    def __init__(self, raw, here="."):
+    def __init__(self, raw, here=".", default_from_name="WebDocs"):
         raw = raw if isinstance(raw, dict) else {}
         self.sink = str(raw.get("sink") or "smtp").strip().lower()
         if self.sink not in ("smtp", "console", "file", "memory"):
@@ -88,7 +88,7 @@ class SmtpConfig:
         self.username = str(raw.get("username") or "").strip()
         self.password_env = str(raw.get("passwordEnv") or "WEBDOC_SMTP_PASSWORD").strip()
         self.from_addr = str(raw.get("from") or "noreply@localhost").strip()
-        self.from_name = _safe_header(raw.get("fromName") or "WebDocs", 80)
+        self.from_name = _safe_header(raw.get("fromName") or default_from_name or "WebDocs", 80)
         self.timeout = max(2, min(60, int(raw.get("timeoutSec") or 15)))
         sink_file = raw.get("sinkFile")
         self.sink_file = os.path.abspath(os.path.join(here, sink_file)) if sink_file else None

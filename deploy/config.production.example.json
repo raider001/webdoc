@@ -1,5 +1,13 @@
 {
   "siteTitle": "My Private Docs",
+  "brand": {
+    "logoFile": "",
+    "faviconFile": "",
+    "logoAlt": "My Private Docs",
+    "tagline": "Private Documentation Portal",
+    "accentColor": "#5b5bf2",
+    "accentDark": "#8b8dff"
+  },
   "allowedHosts": ["docs.example.com"],
   "servedOverHttps": true,
   "readOnly": false,
@@ -69,6 +77,8 @@
       }
     },
     "usersFile": "/data/auth/users.json",
+    "groupsFile": "/data/auth/groups.json",
+    "domainsFile": "/data/auth/domains.json",
     "tokensFile": "/data/auth/tokens.json",
     "auditFile": "/data/auth/audit.jsonl",
     "auditLog": true,

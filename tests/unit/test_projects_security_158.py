@@ -19,7 +19,7 @@ class ProjectSecurity158(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         home = Path(self.temp.name)
         projects = []
-        for name, title, component in [('LM', 'LM', 'LM'), ('FAF-CLONE', 'FAF Clone', 'FAF')]:
+        for name, title, component in [('LM', 'LM', 'LM'), ('BETA-DOCS', 'Beta Docs', 'FAF')]:
             docs = home / name
             docs.mkdir()
             for leaf, access in [('overview', None), ('locked', {'read': ['staff']}),
@@ -33,7 +33,7 @@ class ProjectSecurity158(unittest.TestCase):
                                  indexDir=str(home / ('index-' + name)),
                                  sources=[dict(name=name, path=str(docs), component=component)]))
         config = home / 'config.json'
-        config.write_text(json.dumps(dict(siteTitle='Kalynx', projects=projects, watchIntervalSec=0,
+        config.write_text(json.dumps(dict(siteTitle='Acme Docs', projects=projects, watchIntervalSec=0,
             auth=dict(enabled=True, publicRead=True, usersFile=str(home / 'auth/users.json'),
                       pbkdf2Iterations=50000, groups={'staff': {}}))), encoding='utf-8')
         self.config = serve.load_config(str(config))
@@ -69,7 +69,7 @@ class ProjectSecurity158(unittest.TestCase):
                 client = self.client(read_only)
                 if member:
                     client.cookies.update(signed_in.cookies)
-                for name, other in [('LM', 'FAF-CLONE'), ('FAF-CLONE', 'LM'), ('LM', 'FAF-CLONE')]:
+                for name, other in [('LM', 'BETA-DOCS'), ('BETA-DOCS', 'LM'), ('LM', 'BETA-DOCS')]:
                     with self.subTest(readOnly=read_only, staff=member, project=name):
                         response = client.request('GET', '/site.json?project=' + name)
                         self.assertEqual(response.status, 200)
@@ -77,7 +77,7 @@ class ProjectSecurity158(unittest.TestCase):
                         self.assertEqual(site['project'], name)
                         self.assertEqual(site['readOnly'], read_only)
                         self.assertEqual([s['name'] for s in site['sources']], [name])
-                        self.assertEqual([p['name'] for p in site['projects']], ['LM', 'FAF-CLONE'])
+                        self.assertEqual([p['name'] for p in site['projects']], ['LM', 'BETA-DOCS'])
                         status = client.request('GET', '/api/index/status?project=' + name)
                         self.assertEqual(json.loads(status.body)['docs'], 3 if member else 2)
                         for endpoint in ('graph', 'tree?path=' + name, 'search?q=SECRET', 'coverage'):

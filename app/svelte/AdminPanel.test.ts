@@ -552,4 +552,44 @@ describe('AdminPanel enriched Console', () => {
 
     expect(mocks.deleteAdminDoc).toHaveBeenCalledWith('Docs/eng/sec/plan', 'Platform');
   });
+
+  it('wires Reset 2FA in Accounts tab to adminUser("reset-totp")', async () => {
+    mockAuthState.user = {
+      username: 'root',
+      displayName: 'Root Admin',
+      groups: ['admins'],
+      admin: true,
+      authenticated: true,
+    };
+    notifyAuth();
+    seedResponses({ isGlobalAdmin: true });
+    mocks.adminUser.mockResolvedValue({ ok: true });
+    mocks.listUsers.mockResolvedValue({
+      users: [
+        { username: 'root', displayName: 'Root Admin', disabled: false, admin: true, totpEnabled: false, groups: ['admins'], adminDomains: [] },
+        { username: 'alice', displayName: 'Alice Reader', disabled: false, admin: false, totpEnabled: true, groups: ['eng'], adminDomains: [] },
+      ],
+      groups: mockAuthState.policy.groups,
+    });
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    const { container } = render(AdminPanel, {
+      props: {
+        onClose: vi.fn(),
+        onAddAccount: vi.fn(),
+        initialTab: 'accounts',
+      },
+    });
+    await flushUi();
+
+    const resetBtn = [...container.querySelectorAll<HTMLButtonElement>('button')]
+      .find(b => b.textContent?.trim() === 'Reset 2FA')!;
+    expect(resetBtn).toBeTruthy();
+    resetBtn.click();
+    await flushUi();
+
+    expect(confirmSpy).toHaveBeenCalled();
+    expect(mocks.adminUser).toHaveBeenCalledWith('reset-totp', { username: 'alice' });
+    confirmSpy.mockRestore();
+  });
 });

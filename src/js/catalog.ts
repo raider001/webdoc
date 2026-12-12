@@ -29,6 +29,14 @@ export interface SourceConfig {
  * a sign-in wall before it is able to sign in; auth.js owns that shape, so it is
  * referenced here rather than redeclared.
  */
+export interface SiteBrand {
+  logoUrl?: string | null;
+  logoAlt?: string;
+  tagline?: string;
+  hasCss?: boolean;
+  hasFavicon?: boolean;
+}
+
 export interface SiteConfig {
   readOnly?: boolean;
   /** Top-level sources config: preserve its existing hash-only page URLs. */
@@ -37,6 +45,7 @@ export interface SiteConfig {
   projects?: ProjectSummary[];
   startPage?: boolean;
   siteTitle: string;
+  brand?: SiteBrand;
   defaultDoc: string;
   theme?: string;
   /** renderer plugin ids; main.js hands these straight to plugins.js's loadPlugins */

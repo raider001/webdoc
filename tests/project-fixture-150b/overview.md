@@ -1,6 +1,6 @@
-<!--meta {"title":"FAF Clone Overview","description":"A separate project fixture.","next":["FAF-CLONE/requirements"],"assumes":["LM/overview"]} -->
-# FAF Clone
+<!--meta {"title":"Beta Docs Overview","description":"A separate project fixture.","next":["BETA-DOCS/requirements"],"assumes":["LM/overview"]} -->
+# Beta Docs
 
 This project has its own documents and requirements. The LM reference is unresolved.
 
-[Requirements](FAF-CLONE/requirements)
+[Requirements](BETA-DOCS/requirements)

@@ -45,23 +45,23 @@ def invalid_names_refused(tmp_path, kind, name):
 
 
 def duplicate_sources_and_index_locations_refused(tmp_path):
-    a, b = project(tmp_path, 'LM'), project(tmp_path, 'FAF-CLONE')
+    a, b = project(tmp_path, 'LM'), project(tmp_path, 'BETA-DOCS')
     b['sources'][0]['name'] = 'LM'
     with unittest.TestCase().assertRaises(SystemExit): config(tmp_path, [a, b])
-    b['sources'][0]['name'] = 'FAF-CLONE'
+    b['sources'][0]['name'] = 'BETA-DOCS'
     b['indexDir'] = a['indexDir']
     with unittest.TestCase().assertRaises(SystemExit): config(tmp_path, [a, b])
 
 
 def projects_isolate_search_requirements_coverage_map_and_resolution(tmp_path):
-    a, b = project(tmp_path, 'LM', component='LM'), project(tmp_path, 'FAF-CLONE', component='FAF')
+    a, b = project(tmp_path, 'LM', component='LM'), project(tmp_path, 'BETA-DOCS', component='FAF')
     group = ('<!--meta start {"requirement-group":"sys"}-->\n'
              '| requirement-no | description | trace-to |\n|---|---|---|\n'
              '| 1 | Requirement | R_%s_SYS_1 |\n<!--meta end {"requirement-group":"sys"}-->\n')
     indexes = []
     for p, foreign in [(a, 'FAF'), (b, 'LM')]:
         source = p['sources'][0]
-        other = 'FAF-CLONE' if p is a else 'LM'
+        other = 'BETA-DOCS' if p is a else 'LM'
         text = '<!--meta ' + json.dumps(dict(title=p['name'] + ' unique', next=[other + '/overview'])) + '-->\n'
         (Path(source['path']) / 'overview.md').write_text(text + group % foreign, encoding='utf-8')
     cfg = config(tmp_path, [a, b])
@@ -71,7 +71,7 @@ def projects_isolate_search_requirements_coverage_map_and_resolution(tmp_path):
         idx.reconcile()
         assert idx.state == 'ready'
         assert {r['id'].split('/')[0] for r in idx.search('unique')} == {p['name']}
-        foreign = 'FAF-CLONE' if p['name'] == 'LM' else 'LM'
+        foreign = 'BETA-DOCS' if p['name'] == 'LM' else 'LM'
         assert idx.search(foreign) == []
         coverage = idx.coverage()
         assert len(coverage['requirements']) == 1
@@ -110,7 +110,7 @@ class ProjectTests(unittest.TestCase):
     def test_project_card_metadata_is_optional_and_published(self):
         a, b = project(self.folder, 'Alpha'), project(self.folder, 'Beta')
         a['description'] = 'Alpha documentation'
-        cfg = config(self.folder, [a, b], siteTitle='Kalynx')
+        cfg = config(self.folder, [a, b], siteTitle='Acme Docs')
         class Handler(serve.DocHandler):
             config = cfg
         handler = object.__new__(Handler)
@@ -119,7 +119,7 @@ class ProjectTests(unittest.TestCase):
         replies = []
         handler._json = lambda status, body: replies.append(body)
         handler._site_json()
-        self.assertEqual(replies[0]['siteTitle'], 'Kalynx')
+        self.assertEqual(replies[0]['siteTitle'], 'Acme Docs')
         cards = replies[0]['projects']
         self.assertEqual(cards[0]['description'], 'Alpha documentation')
         self.assertEqual(cards[0]['defaultDoc'], 'Alpha/overview')
@@ -147,14 +147,14 @@ class ProjectTests(unittest.TestCase):
     def test_isolation(self): projects_isolate_search_requirements_coverage_map_and_resolution(self.folder)
     def test_compatible_urls(self): request_context_preserves_lm_urls_and_scopes_explicit_projects(self.folder)
     def test_valid_names(self):
-        for name in ['FAF-CLONE', 'project_2', 'LM']:
+        for name in ['BETA-DOCS', 'project_2', 'LM']:
             with self.subTest(name=name): names_accept_hyphens_underscores_and_digits(self.folder, name)
     def test_invalid_names(self):
         for kind, name in [('name', 'bad name'), ('name', '../bad'), ('source', 'bad!'), ('component', 'C-X'), ('component', 'C_X')]:
             with self.subTest(kind=kind, name=name): invalid_names_refused(self.folder, kind, name)
 
     def test_multiple_sources_resolve_only_within_their_project(self):
-        a, b = project(self.folder, 'LM'), project(self.folder, 'FAF-CLONE')
+        a, b = project(self.folder, 'LM'), project(self.folder, 'BETA-DOCS')
         extra = project(self.folder, 'Extra_Source')['sources'][0]
         a['sources'].append(extra)
         (Path(extra['path']) / 'overview.md').write_text('# Extra page\n', encoding='utf-8')
@@ -163,7 +163,7 @@ class ProjectTests(unittest.TestCase):
         try:
             idx.reconcile()
             assert idx.resolve('LM/overview', ['Extra_Source/overview']) == {'Extra_Source/overview': 'Extra_Source/overview'}
-            assert idx.resolve('LM/overview', ['FAF-CLONE/overview']) == {'FAF-CLONE/overview': None}
+            assert idx.resolve('LM/overview', ['BETA-DOCS/overview']) == {'BETA-DOCS/overview': None}
         finally: idx._conn().close()
 
     def test_read_only_sources_refuse_document_result_and_run_writes(self):

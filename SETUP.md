@@ -82,12 +82,14 @@ That is the whole install. The rest of this guide is configuration.
 
 ### 5. How configuration works
 
-There is one file, `config.json`, next to `serve.py`. Use `--config` to point
+There is one file, `config.json`, next to `serve.py`. Use `--config` (or the `WEBDOC_CONFIG` environment variable) to point
 at a different one:
 
+```bash
+python serve.py --config /srv/webdoc/handbook.json
 ```
-python serve.py --config C:\sites\handbook.json
-```
+
+For containerized self-hosting, see `deploy/docker-compose.yml`, `deploy/.env.example`, and `deploy/config.production.example.json`.
 
 - **Documents never need a restart.** Add, edit or delete a `.md` file and it
   is part of the site on the next page load. Edits made in the browser are
@@ -105,7 +107,7 @@ Replace `config.json` with your own. A minimal one:
 {
   "siteTitle": "Team docs",
   "sources": [
-    { "name": "Guide", "path": "C:/work/handbook", "component": "GD" }
+    { "name": "Guide", "path": "/srv/docs/handbook", "component": "GD" }
   ],
   "defaultDoc": "Guide/overview",
   "plugins": ["mermaid", "software-design", "model-viewer"]
@@ -116,8 +118,8 @@ Each entry in `sources` mounts one folder of Markdown:
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `name` | yes | The folder's namespace: letters, digits, `-` and `_`. It is the first part of every document id, so `C:/work/handbook/setup/install.md` becomes `Guide/setup/install`. Must be unique on the server. |
-| `path` | yes | The folder on disk. A relative path is relative to `serve.py`'s folder. An absolute path can be anywhere. |
+| `name` | yes | The folder's namespace: letters, digits, `-` and `_`. It is the first part of every document id, so `<source-path>/setup/install.md` becomes `Guide/setup/install`. Must be unique on the server. |
+| `path` | yes | The folder on disk. A relative path resolves against the directory containing `config.json`. An absolute path can be anywhere (e.g. `/srv/docs/handbook` on Linux/macOS or `C:/docs/handbook` on Windows). |
 | `component` | yes | Letters and digits only. It prefixes every requirement id in this folder: `R_GD_INSTALL_1`. The server refuses to start without it. |
 | `testResults` | no | This folder's automated xUnit/JUnit report, relative to the folder. See [Test results](#9-test-results-and-test-runs). |
 | `runTests` | no | A command readers can start from the page to re-run tests. See [Test results](#9-test-results-and-test-runs). |
@@ -163,13 +165,13 @@ projects, the bare site URL opens a start page with one card per project.
       "title": "Product guides",
       "description": "Setup and everyday use.",
       "defaultDoc": "Guides/overview",
-      "sources": [{ "name": "Guides", "path": "C:/work/guides", "component": "GD" }]
+      "sources": [{ "name": "Guides", "path": "/srv/docs/guides", "component": "GD" }]
     },
     {
       "name": "Platform",
       "title": "Platform programme",
       "defaultDoc": "Platform/overview",
-      "sources": [{ "name": "Platform", "path": "C:/work/platform/docs", "component": "PL" }]
+      "sources": [{ "name": "Platform", "path": "/srv/docs/platform", "component": "PL" }]
     }
   ]
 }
@@ -239,12 +241,12 @@ Other `auth` keys you may want:
 | `publicRead` | `false` | Pages without an access rule can be read without signing in. |
 | `defaultGroups` | `[]` | Groups a newly registered account joins. |
 | `writeGroups` | `null` | Who may edit unrestricted pages. `null` means any signed-in account. |
-| `sessionIdleMinutes` / `sessionMaxHours` | `480` / `720` | Session lifetimes. |
+| `sessionIdleMinutes` / `sessionMaxHours` | `60` / `168` | Idle timeout (minutes) and absolute session lifetime (hours). |
 | `passwordMinLength` | `10` | Minimum password length. |
 | `cookieSecure` | `false` | **Set `true` when the site is served over HTTPS.** |
 | `trustedProxies` | `[]` | Reverse proxies whose `X-Forwarded-For` header is believed. |
 | `loginMode` | `"password"` | `"password"`, `"email_otp"`, or `"both"`. |
-| `totp` | `"off"` | TOTP 2FA policy: `"off"`, `"admins"`, or `"all"`. Set `WEBDOC_AUTH_KEY` in the environment to encrypt TOTP secrets at rest. |
+| `totp` | `"optional"` | TOTP 2FA policy: `"off"`, `"optional"`, `"admins"`, or `"required"`. Set `WEBDOC_AUTH_KEY` in the environment to encrypt TOTP secrets at rest. |
 
 The configuration reference in the manual (**Reference → Configuration**)
 lists every key.
@@ -258,7 +260,7 @@ requirements are verified.
 writes:
 
 ```json
-{ "name": "Guide", "path": "C:/work/handbook", "component": "GD",
+{ "name": "Guide", "path": "/srv/docs/handbook", "component": "GD",
   "testResults": ".results.xml" }
 ```
 
@@ -274,9 +276,9 @@ that runs a fixed command and reloads the results:
 
 ```json
 "runTests": {
-  "command": ["C:/tools/python.exe", "run_tests.py", "--output", "{results}"],
-  "cwd": "C:/work/handbook-tests",
-  "output": "C:/work/handbook-tests/out/units.xml",
+  "command": ["/usr/bin/python3", "run_tests.py", "--output", "{results}"],
+  "cwd": "/srv/handbook-tests",
+  "output": "/srv/handbook-tests/out/units.xml",
   "timeoutSec": 900,
   "env": { "PYTHONDONTWRITEBYTECODE": "1" },
   "cases": ["T_GD_INSTALL_1.1", "T_GD_INSTALL_1.2"]

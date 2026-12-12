@@ -3,7 +3,7 @@
 webdoc_runs.ProcessTree creates a runner suspended and only then moves it into
 its run's kill-on-close job. A server stopped in that gap (Stop-Process, or a
 test fixture's terminate(): no Python clean-up runs) left the runner suspended
-for good; KALYNX-158-REMERGE found one after this suite's own fixture servers.
+for good; brief 158 found one after this suite's own fixture servers.
 
 The helper below stands in for the server. It holds the gap open, then either
 terminates itself the way Stop-Process does, or has its start-up fail in-process
