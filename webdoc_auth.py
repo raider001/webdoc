@@ -348,6 +348,37 @@ def validate_username(name):
     return True, ""
 
 
+def validate_group_name(name):
+    """-> (ok, canonical_key, message)."""
+    raw = str(name or "").strip()
+    if not raw:
+        return False, "", "A group name is required."
+    if CONTROL_RE.search(raw) or "\x00" in raw or "  " in raw:
+        return False, "", "Group name contains invalid whitespace or control characters."
+    if len(raw) < 2 or len(raw) > 32:
+        return False, "", "Group names must be 2-32 characters."
+    if not GROUP_RE.match(raw):
+        return False, "", ("Group names may use letters, digits, spaces, dot, dash and underscore, "
+                           "and must start and end with a letter or digit.")
+    return True, normalize_group(raw), ""
+
+
+def validate_hex_color(value):
+    """-> (ok, cleaned_or_none, message). Empty/None clears to auto-derived color."""
+    if value is None:
+        return True, None, ""
+    raw = str(value).strip()
+    if not raw:
+        return True, None, ""
+    if not _COLOR_RE.match(raw):
+        return False, None, "Color must be a hex color like #0ea5e9 or #09f."
+    return True, raw.lower(), ""
+
+
+def clean_group_description(value):
+    return CONTROL_RE.sub("", str(value or "")).strip()[:200]
+
+
 def validate_password(password, min_length=10):
     raw = str(password or "")
     if len(raw) < min_length:
@@ -647,15 +678,99 @@ class UserStore:
     def delete(self, username):
         lc = normalize_username(username)
         with self._lock:
+            self._maybe_reload()
             if lc not in self._users:
                 return False
             del self._users[lc]
             self._save()
             return True
 
+    def remove_group_from_all(self, group_name):
+        """Strip `group_name` from every user record. -> list of affected usernames."""
+        g = normalize_group(group_name)
+        if not g:
+            return []
+        affected = []
+        with self._lock:
+            self._maybe_reload()
+            for rec in self._users.values():
+                groups = list(rec.get("groups") or [])
+                if g in groups:
+                    rec["groups"] = [x for x in groups if x != g]
+                    affected.append(rec["username"])
+            if affected:
+                self._save()
+        return affected
+
+    def update_group_members(self, group_name, *, add=None, remove=None, set_members=None):
+        """Atomically update membership of `group_name`. -> (affected_usernames, err)."""
+        g = normalize_group(group_name)
+        if not g:
+            return None, "Invalid group name."
+        with self._lock:
+            self._maybe_reload()
+            if set_members is not None:
+                if not isinstance(set_members, list):
+                    return None, "members must be a list of usernames"
+                target_lcs = set()
+                for raw_u in set_members:
+                    u_lc = normalize_username(raw_u)
+                    if not u_lc:
+                        continue
+                    if u_lc not in self._users:
+                        return None, "No such account: %s" % str(raw_u)
+                    target_lcs.add(u_lc)
+                affected = []
+                for u_lc, rec in self._users.items():
+                    groups = list(rec.get("groups") or [])
+                    has = g in groups
+                    want = u_lc in target_lcs
+                    if want and not has:
+                        rec["groups"] = sorted(set(groups) | {g})
+                        affected.append(rec["username"])
+                    elif not want and has:
+                        rec["groups"] = [x for x in groups if x != g]
+                        affected.append(rec["username"])
+                if affected:
+                    self._save()
+                return affected, None
+
+            add_lcs = set()
+            for raw_u in (add or ()):
+                u_lc = normalize_username(raw_u)
+                if not u_lc:
+                    continue
+                if u_lc not in self._users:
+                    return None, "No such account: %s" % str(raw_u)
+                add_lcs.add(u_lc)
+            rem_lcs = set()
+            for raw_u in (remove or ()):
+                u_lc = normalize_username(raw_u)
+                if not u_lc:
+                    continue
+                if u_lc not in self._users:
+                    return None, "No such account: %s" % str(raw_u)
+                rem_lcs.add(u_lc)
+            if add_lcs & rem_lcs:
+                return None, "Username cannot appear in both add and remove."
+            affected = []
+            for u_lc in (add_lcs | rem_lcs):
+                rec = self._users[u_lc]
+                groups = list(rec.get("groups") or [])
+                if u_lc in add_lcs and g not in groups:
+                    rec["groups"] = sorted(set(groups) | {g})
+                    affected.append(rec["username"])
+                elif u_lc in rem_lcs and g in groups:
+                    rec["groups"] = [x for x in groups if x != g]
+                    affected.append(rec["username"])
+            if affected:
+                self._save()
+            return affected, None
+
     def admin_count(self, admin_groups=()):
         groups = frozenset(normalize_groups(admin_groups))
         with self._lock:
+            self._maybe_reload()
             return sum(1 for r in self._users.values()
                        if not r.get("disabled")
                        and (r.get("admin") or (groups & frozenset(r.get("groups") or ()))))
@@ -1007,20 +1122,257 @@ class RateLimiter:
                     del self._hits[k]
 
 
+# ---- dynamic groups store --------------------------------------------------
+def _normalize_owner_scope(raw):
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("type") or "").strip().lower()
+    proj = str(raw.get("project") or "").strip()
+    if kind == "project" and proj:
+        return {"type": "project", "project": proj}
+    src = str(raw.get("source") or "").strip()
+    if kind == "source" and proj and src:
+        return {"type": "source", "project": proj, "source": src}
+    path = str(raw.get("path") or "").strip().strip("/")
+    if kind == "folder" and proj and src and path:
+        return {"type": "folder", "project": proj, "source": src, "path": path}
+    return None
+
+
+class GroupStore:
+    """Dynamic access groups stored in `.webdoc-auth/groups.json`, merged with config.json seeds."""
+
+    def __init__(self, path, auth_cfg):
+        self.path = os.path.abspath(path)
+        self.auth_cfg = auth_cfg
+        self._lock = threading.RLock()
+        self._overrides = {}     # key -> group record
+        self._deleted_seeds = set()
+        self._stat_sig = None
+        try:
+            os.makedirs(os.path.dirname(self.path) or ".", mode=0o700, exist_ok=True)
+        except OSError:
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        self._load()
+
+    def _file_sig(self):
+        try:
+            st = os.stat(self.path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _maybe_reload(self):
+        with self._lock:
+            sig = self._file_sig()
+            if sig != self._stat_sig:
+                self._load()
+
+    def _load(self):
+        with self._lock:
+            try:
+                with open(self.path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except FileNotFoundError:
+                self._overrides = {}
+                self._deleted_seeds = set()
+                self._stat_sig = None
+                return
+            except (OSError, ValueError) as e:
+                raise RuntimeError("could not read the group file %s: %s" % (self.path, e))
+            loaded = {}
+            raw_groups = data.get("groups") or {}
+            if isinstance(raw_groups, dict):
+                items = raw_groups.items()
+            elif isinstance(raw_groups, list):
+                items = [(g.get("name"), g) for g in raw_groups if isinstance(g, dict)]
+            else:
+                items = ()
+            for raw_name, rec in items:
+                ok, key, _ = validate_group_name(raw_name)
+                if not ok or not isinstance(rec, dict):
+                    continue
+                _, color, _ = validate_hex_color(rec.get("color"))
+                loaded[key] = {
+                    "name": key,
+                    "label": clean_display_name(rec.get("label"), key),
+                    "description": clean_group_description(rec.get("description")),
+                    "color": color,
+                    "ownerScope": _normalize_owner_scope(rec.get("ownerScope")),
+                    "createdAt": str(rec.get("createdAt") or ""),
+                    "updatedAt": str(rec.get("updatedAt") or ""),
+                }
+            deleted = set()
+            for raw_name in (data.get("deletedSeeds") or []):
+                k = normalize_group(raw_name)
+                if k:
+                    deleted.add(k)
+            self._overrides = loaded
+            self._deleted_seeds = deleted
+            self._stat_sig = self._file_sig()
+
+    def _save(self):
+        with self._lock:
+            payload = {
+                "version": 1,
+                "groups": {k: self._overrides[k] for k in sorted(self._overrides)},
+                "deletedSeeds": sorted(self._deleted_seeds),
+            }
+            tmp = self.path + ".tmp"
+            try:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+            except OSError:
+                handle = open(tmp, "w", encoding="utf-8")
+            with handle as fh:
+                json.dump(payload, fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+            self._stat_sig = self._file_sig()
+
+    def merged_map(self):
+        with self._lock:
+            self._maybe_reload()
+            seeds = self.auth_cfg.seed_groups_map()
+            protected = self.auth_cfg.protected_groups()
+            out = {}
+            for key, spec in seeds.items():
+                if key in self._deleted_seeds and key not in protected:
+                    continue
+                out[key] = {
+                    "name": key,
+                    "label": spec["label"],
+                    "description": spec.get("description") or "",
+                    "color": spec.get("color"),
+                    "ownerScope": None,
+                    "isSeed": True,
+                    "protected": key in protected,
+                }
+            for key, spec in self._overrides.items():
+                is_prot = key in protected
+                out[key] = {
+                    "name": key,
+                    "label": spec["label"],
+                    "description": spec.get("description") or "",
+                    "color": spec.get("color"),
+                    "ownerScope": None if is_prot else spec.get("ownerScope"),
+                    "isSeed": key in seeds,
+                    "protected": is_prot,
+                }
+            return out
+
+    def list_groups(self):
+        m = self.merged_map()
+        return [m[k] for k in sorted(m)]
+
+    def get(self, name):
+        return self.merged_map().get(normalize_group(name))
+
+    def known_groups(self):
+        return sorted(self.merged_map().keys())
+
+    def create(self, name, label=None, description="", color=None, owner_scope=None):
+        ok, key, msg = validate_group_name(name)
+        if not ok:
+            return None, msg
+        cok, clean_col, cmsg = validate_hex_color(color)
+        if not cok:
+            return None, cmsg
+        norm_scope = _normalize_owner_scope(owner_scope)
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self._lock:
+            self._maybe_reload()
+            current = self.merged_map()
+            if key in current:
+                return None, "Group '%s' already exists." % key
+            if key in self.auth_cfg.protected_groups():
+                return None, "Group '%s' is reserved by server configuration." % key
+            rec = {
+                "name": key,
+                "label": clean_display_name(label, str(name).strip() or key),
+                "description": clean_group_description(description),
+                "color": clean_col,
+                "ownerScope": norm_scope,
+                "createdAt": now,
+                "updatedAt": now,
+            }
+            self._deleted_seeds.discard(key)
+            self._overrides[key] = rec
+            self._save()
+            return self.get(key), None
+
+    def update(self, name, *, label=None, description=None, color=None,
+               update_label=False, update_description=False, update_color=False,
+               owner_scope=None, update_scope=False):
+        key = normalize_group(name)
+        if not key:
+            return None, "Group name is required."
+        if update_color:
+            cok, clean_col, cmsg = validate_hex_color(color)
+            if not cok:
+                return None, cmsg
+        else:
+            clean_col = None
+        with self._lock:
+            self._maybe_reload()
+            current = self.merged_map()
+            existing = current.get(key)
+            if not existing:
+                return None, "No such group."
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            prev_ov = self._overrides.get(key) or {}
+            rec = {
+                "name": key,
+                "label": clean_display_name(label, key) if update_label else existing["label"],
+                "description": clean_group_description(description) if update_description else existing["description"],
+                "color": clean_col if update_color else existing["color"],
+                "ownerScope": (
+                    None if key in self.auth_cfg.protected_groups()
+                    else (_normalize_owner_scope(owner_scope) if update_scope else existing.get("ownerScope"))
+                ),
+                "createdAt": prev_ov.get("createdAt") or now,
+                "updatedAt": now,
+            }
+            self._overrides[key] = rec
+            self._save()
+            return self.get(key), None
+
+    def delete(self, name):
+        key = normalize_group(name)
+        if not key:
+            return False, "Group name is required."
+        if key in self.auth_cfg.protected_groups():
+            return False, "Group '%s' is protected by server configuration and cannot be deleted." % key
+        with self._lock:
+            self._maybe_reload()
+            current = self.merged_map()
+            if key not in current:
+                return False, "No such group."
+            self._overrides.pop(key, None)
+            if key in self.auth_cfg.seed_groups_map():
+                self._deleted_seeds.add(key)
+            self._save()
+            return True, None
+
+
 # ---- principal + config ----------------------------------------------------
 class Principal:
     """Who a request is: an authenticated account, or the anonymous visitor."""
 
-    __slots__ = ("username", "display_name", "groups", "admin", "authenticated",
-                 "email", "totp_enabled", "auth_method", "token")
+    __slots__ = ("username", "display_name", "groups", "admin", "domain_scopes",
+                 "domain_admin", "authenticated", "email", "totp_enabled",
+                 "auth_method", "token")
 
     def __init__(self, username=None, display_name=None, groups=(), admin=False,
                  authenticated=False, email="", totp_enabled=False,
-                 auth_method="anonymous", token=None):
+                 auth_method="anonymous", token=None, domain_scopes=()):
         self.username = username
         self.display_name = display_name or username or "Guest"
         self.groups = frozenset(normalize_groups(groups))
         self.admin = bool(admin)
+        self.domain_scopes = tuple(domain_scopes or ())
+        self.domain_admin = bool(self.domain_scopes) and not self.admin
         self.authenticated = bool(authenticated)
         self.email = str(email or "")
         self.totp_enabled = bool(totp_enabled)
@@ -1032,11 +1384,35 @@ class Principal:
             return True
         return bool(self.groups & frozenset(groups or ()))
 
+    def is_admin_for_doc(self, doc_id, project=None):
+        if self.admin:
+            return True
+        if not self.authenticated or not self.domain_scopes:
+            return False
+        import webdoc_domains
+        return webdoc_domains.any_scope_contains_doc(self.domain_scopes, doc_id, project)
+
+    def is_admin_for_scope(self, scope):
+        if self.admin:
+            return True
+        if not self.authenticated or not self.domain_scopes:
+            return False
+        import webdoc_domains
+        return webdoc_domains.any_scope_contains(self.domain_scopes, scope)
+
+    def scope_keys(self):
+        if not self.domain_scopes:
+            return ()
+        import webdoc_domains
+        return tuple(sorted(webdoc_domains.scope_key(s) for s in self.domain_scopes))
+
     def to_json(self):
         return {
             "username": self.username, "displayName": self.display_name,
             "email": self.email, "totpEnabled": self.totp_enabled,
             "groups": sorted(self.groups), "admin": self.admin,
+            "domainAdmin": self.domain_admin,
+            "adminDomains": [dict(s) for s in self.domain_scopes],
             "authenticated": self.authenticated,
         }
 
@@ -1079,7 +1455,7 @@ class AuthConfig:
         ag = raw.get("aclGroups", None)
         self.acl_groups = normalize_groups(ag) if isinstance(ag, list) else None
 
-        self.groups = {}
+        self._seed_groups = {}
         raw_groups = raw.get("groups")
         if isinstance(raw_groups, dict):
             for name, spec in raw_groups.items():
@@ -1087,7 +1463,7 @@ class AuthConfig:
                 if not key or not GROUP_RE.match(str(name).strip()):
                     continue
                 spec = spec if isinstance(spec, dict) else {}
-                self.groups[key] = {
+                self._seed_groups[key] = {
                     "name": key,
                     "label": clean_display_name(spec.get("label"), str(name).strip()),
                     "description": clean_display_name(spec.get("description"), "")[:200],
@@ -1097,9 +1473,10 @@ class AuthConfig:
             for name in raw_groups:
                 key = normalize_group(name)
                 if key and GROUP_RE.match(str(name).strip()):
-                    self.groups[key] = {"name": key, "label": str(name).strip(), "description": "", "color": None}
+                    self._seed_groups[key] = {"name": key, "label": str(name).strip(), "description": "", "color": None}
         for key in list(self.admin_groups) + list(self.default_groups) + list(self.anonymous_groups):
-            self.groups.setdefault(key, {"name": key, "label": key, "description": "", "color": None})
+            self._seed_groups.setdefault(key, {"name": key, "label": key, "description": "", "color": None})
+        self.group_store = None
 
         self.session_idle_minutes = _clamp_int(raw.get("sessionIdleMinutes", 60), 5, 60 * 24 * 30)
         self.session_max_hours = _clamp_int(raw.get("sessionMaxHours", 168), 1, 24 * 365)
@@ -1117,6 +1494,10 @@ class AuthConfig:
         users_file = raw.get("usersFile") or os.path.join(".webdoc-auth", "users.json")
         self.users_file = os.path.abspath(os.path.join(here, users_file))
         self.auth_dir = os.path.dirname(self.users_file)
+        groups_file = raw.get("groupsFile") or os.path.join(self.auth_dir, "groups.json")
+        self.groups_file = os.path.abspath(os.path.join(here, groups_file))
+        domains_file = raw.get("domainsFile") or os.path.join(self.auth_dir, "domains.json")
+        self.domains_file = os.path.abspath(os.path.join(here, domains_file))
         tokens_file = raw.get("tokensFile") or os.path.join(self.auth_dir, "tokens.json")
         self.tokens_file = os.path.abspath(os.path.join(here, tokens_file))
         audit_file = raw.get("auditFile") or os.path.join(self.auth_dir, "audit.jsonl")
@@ -1127,13 +1508,36 @@ class AuthConfig:
     def secret_key(self):
         return os.environ.get(self.auth_key_env, "") if self.auth_key_env else ""
 
-    def totp_required_for(self, user_record):
+    def seed_groups_map(self):
+        return dict(self._seed_groups)
+
+    def protected_groups(self):
+        out = set(self.admin_groups) | set(self.default_groups) | set(self.anonymous_groups)
+        if self.acl_groups is not None:
+            out.update(self.acl_groups)
+        if self.write_groups is not None:
+            out.update(self.write_groups)
+        return frozenset(out)
+
+    @property
+    def groups(self):
+        if self.group_store is not None:
+            return self.group_store.merged_map()
+        protected = self.protected_groups()
+        return {
+            k: {**v, "ownerScope": None, "isSeed": True, "protected": k in protected}
+            for k, v in self._seed_groups.items()
+        }
+
+    def totp_required_for(self, user_record, is_domain_admin=False):
         if self.totp_policy == "off":
             return False
         if self.totp_policy == "required":
             return True
         if self.totp_policy == "admins":
-            return bool(user_record.get("admin")) or self.is_admin_groups(user_record.get("groups") or ())
+            return (bool(user_record.get("admin"))
+                    or self.is_admin_groups(user_record.get("groups") or ())
+                    or bool(is_domain_admin))
         return False
 
     def group_label(self, name):
@@ -1149,8 +1553,22 @@ class AuthConfig:
     def acl_editor_groups(self):
         return self.acl_groups if self.acl_groups is not None else self.admin_groups
 
-    def to_json(self, include_groups=True):
+    def to_json(self, include_groups=True, visible_groups=None):
         """What /site.json & /api/auth/me publish. Redacts internal groups when private+unauth."""
+        groups_map = self.groups
+        if not include_groups:
+            pub_groups = []
+        elif visible_groups is not None:
+            allowed = set(visible_groups)
+            pub_groups = [
+                {"name": g["name"], "label": g["label"], "description": g["description"], "color": g["color"]}
+                for k, g in sorted(groups_map.items()) if k in allowed
+            ]
+        else:
+            pub_groups = [
+                {"name": g["name"], "label": g["label"], "description": g["description"], "color": g["color"]}
+                for _, g in sorted(groups_map.items())
+            ]
         out = {
             "enabled": self.enabled,
             "allowRegistration": self.enabled and self.allow_registration,
@@ -1159,7 +1577,7 @@ class AuthConfig:
             "loginMode": self.login_mode,
             "totp": self.totp_policy,
             "passwordMinLength": self.password_min_length,
-            "groups": [self.groups[k] for k in sorted(self.groups)] if include_groups else [],
+            "groups": pub_groups,
             "adminGroups": list(self.admin_groups) if include_groups else [],
         }
         return out
@@ -1181,7 +1599,7 @@ def _clean_color(value):
     return v if _COLOR_RE.match(v) else None
 
 
-def make_principal(cfg, user_record, auth_method="session", token=None):
+def make_principal(cfg, user_record, auth_method="session", token=None, domain_scopes=()):
     groups = normalize_groups(user_record.get("groups"))
     admin = bool(user_record.get("admin")) or cfg.is_admin_groups(groups)
     return Principal(
@@ -1192,6 +1610,7 @@ def make_principal(cfg, user_record, auth_method="session", token=None):
         totp_enabled=bool(user_record.get("totpEnabled")),
         auth_method=auth_method,
         token=token,
+        domain_scopes=domain_scopes,
     )
 
 

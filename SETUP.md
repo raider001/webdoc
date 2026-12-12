@@ -178,7 +178,11 @@ projects, the bare site URL opens a start page with one card per project.
 Project names follow the same rules as source names. Each project gets its own
 index folder under `indexDir` unless you give it an `indexDir` of its own.
 
-### 8. Accounts and access groups
+### 8. Accounts, dynamic groups, and domain admins
+
+WebDocs supports user accounts, **dynamic access groups** (`.webdoc-auth/groups.json` merged safely with `auth.groups` in `config.json`), and **Project / Source / Folder domain permissions & delegated Domain Admins** (`.webdoc-auth/domains.json`) managed directly inside the browser **Admin Console** without restarting the server.
+
+### 8a. Basic configuration in config.json
 
 Out of the box there are no accounts. **Anyone who can reach the server can
 read and edit everything.** That is fine on your own machine. Turn accounts on
@@ -206,22 +210,25 @@ before you share the site.
    python -B bootstrap_admin.py --config config.json --username admin
    ```
 
-3. Start the server and sign in. Administrators click **Admin** in the header
-   (or **Admin Console…** in the account menu) to create and delete documents,
-   set per-document group and individual user permissions, manage accounts, and
-   restore deleted documents from Trash.
+3. Start the server and sign in. Global administrators and delegated Domain
+   Administrators click **Admin** in the header (or **Admin Console…** in the
+   account menu) to configure Project/Source/Folder domain permissions and
+   Domain Admins (**Projects & Domains**), manage documents and per-document ACLs
+   (**Documents & Permissions**), create/edit/delete dynamic user groups and
+   assign members live (**Groups**), manage user accounts (**Accounts**, global
+   admins only), and restore deleted documents from Trash (**Trash**).
 
-4. Lock a page down with an `access` rule in its metadata — either via **Admin
-   → Documents & Permissions** or directly in the document header, for example
-   `"access": {"read": ["staff"], "readUsers": ["alex"], "writeUsers": ["alex"]}`.
-   The rule also covers the pages that follow it (its `next` chain). The bundled
-   manual's **Set up accounts** how-to covers rules, Email OTP, and TOTP 2FA in
-   detail.
+4. Lock down a Project, Source, or Folder in **Projects & Domains** (or a single
+   page in **Documents & Permissions** / document metadata, e.g.
+   `"access": {"read": ["staff"], "readUsers": ["alex"], "writeUsers": ["alex"]}`).
+   Domain restrictions cascade strictly down `Project → Source → Folder → Document`,
+   and page rules also cover pages following them along `next`.
 
-Accounts are stored in `.webdoc-auth/users.json` (change it with
-`auth.usersFile`). Keep that folder private and out of version control. It
-holds the password hashes. Sessions live in memory, so a restart signs
-everyone out.
+Accounts, dynamic groups, and domain rules are stored in
+`.webdoc-auth/users.json`, `.webdoc-auth/groups.json`, and
+`.webdoc-auth/domains.json` (`auth.usersFile`, `auth.groupsFile`,
+`auth.domainsFile`). Keep that folder private and out of version control.
+Sessions live in memory, so a restart signs everyone out.
 
 Other `auth` keys you may want:
 
@@ -386,6 +393,8 @@ line you tested by hand.
 | --- | --- | --- |
 | `.webdoc-index/` | Search index and cached metadata. | Yes. It rebuilds on the next start. |
 | `.webdoc-auth/users.json` | Accounts and password hashes. | No. Back it up and keep it private. |
+| `.webdoc-auth/groups.json` | Dynamic user groups, labels, colors, and seed tombstones. | No. Keep with `.webdoc-auth/`. |
+| `.webdoc-auth/domains.json` | Project/source/folder domain ACLs and delegated Domain Admins. | No. Keep with `.webdoc-auth/`. |
 | `<source>/.webdoc-tests.json` | Manual test results for that folder. | No. It travels with your documents. |
 
 WebDocs changes your Markdown only when someone edits, moves or deletes a page

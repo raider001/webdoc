@@ -37,6 +37,10 @@ hand-written browser code rather than on a library.
 
 ## Notes on two of these
 
+**Dynamic user groups** declared in `.webdoc-auth/groups.json` extend and customize the seed `auth.groups` in `config.json` without server restarts while preventing deletion of protected configuration groups (`adminGroups`, `defaultGroups`, `anonymousGroups`, `aclGroups`, `writeGroups`).
+
+**Domain permissions and Domain Admins** (`.webdoc-auth/domains.json`) enforce strict hierarchical precedence (`Project -> Source -> Folder -> Document`): non-global Domain Administrators cannot widen permissions beyond enclosing domain bounds, disable inheritance inside restricted domains, access global account management, or read/mutate documents outside their delegated scope.
+
 **Row 6** is the one that makes the feature usable rather than tedious: a chapter
 is locked by locking its entry point. The inheritance is a union across paths, so
 a page reachable from two restricted chapters is readable by either chapter's

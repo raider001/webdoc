@@ -322,18 +322,38 @@ def _merge(a, b):
     return tuple(sorted(set(a) | set(b)))
 
 
-def compute_effective(explicit, edges, doc_ids):
-    """Propagate document ACLs down the `next` graph.
+def _domain_origin_compatible(orig_dom, target_dom):
+    """True when `orig_dom` is inside or at least as constrained as `target_dom`."""
+    if orig_dom is None:
+        return False
+    orig_from = tuple(orig_dom.get("domainFrom") or ())
+    tgt_from = tuple(target_dom.get("domainFrom") or ())
+    if not tgt_from:
+        return True
+    # Every domain rule covering target also covers origin if target's origins are a prefix.
+    if len(orig_from) >= len(tgt_from) and orig_from[:len(tgt_from)] == tgt_from:
+        return True
+    return False
 
-    explicit  {doc_id: spec-or-None} as returned by normalize_access
-    edges     iterable of (from_id, to_id) pairs - a `next` edge from -> to
-    doc_ids   every known document id
 
-    -> {doc_id: {read, write, hidden, explicit, inheritedFrom}} where `read` and
-    `write` are tuples of group names or None for unrestricted.
+def _bound_field_with_domain(prop_groups, prop_users, dom_groups, dom_users):
+    """Intersect a `next`-propagated field coming from outside `dom` with `dom`."""
+    g_inter = tuple(sorted((set(prop_groups or ()) & set(dom_groups or ())) - set(UNPARSABLE)))
+    u_inter = tuple(sorted((set(prop_users or ()) & set(dom_users or ())) - set(UNPARSABLE)))
+    if not g_inter and not u_inter:
+        return UNPARSABLE, None
+    return (g_inter if g_inter else None), (u_inter if u_inter else None)
 
-    Monotonic: a document's group sets only ever grow, so a cycle in `next`
-    converges instead of looping forever.
+
+def compute_effective(explicit, edges, doc_ids, domain_acl=None):
+    """Propagate document ACLs down the `next` graph, combined with domain ACLs.
+
+    explicit    {doc_id: spec-or-None} as returned by normalize_access
+    edges       iterable of (from_id, to_id) pairs - a `next` edge from -> to
+    doc_ids     every known document id
+    domain_acl  optional {doc_id: cascaded_domain_acl} from Project->Source->Folder
+
+    -> {doc_id: {read, write, readUsers, writeUsers, hidden, explicit, inheritedFrom, domainFrom}}
     """
     eff = {}
     for did in doc_ids:
@@ -346,6 +366,7 @@ def compute_effective(explicit, edges, doc_ids):
             "hidden": bool(spec["hidden"]) if spec else False,
             "explicit": bool(spec),
             "inheritedFrom": (),
+            "domainFrom": (),
         }
 
     out_edges = {}
@@ -410,11 +431,69 @@ def compute_effective(explicit, edges, doc_ids):
                 target["inheritedFrom"] = tuple(sorted(origins[nxt] - {nxt}))[:8]
                 if not spec or spec.get("propagate", True):
                     queue.append(nxt)
+
+    if domain_acl:
+        for did in doc_ids:
+            dom = domain_acl.get(did)
+            if not dom:
+                continue
+            spec = explicit.get(did)
+            if spec and not spec.get("inherit", True):
+                continue
+            target = eff[did]
+            inherited_domain = False
+            declares_read = bool(spec and (spec["read"] is not None or spec.get("readUsers") is not None))
+            declares_write = bool(spec and (spec["write"] is not None or spec.get("writeUsers") is not None))
+
+            dom_has_read = dom.get("read") is not None or dom.get("readUsers") is not None
+            if not declares_read and dom_has_read:
+                if target["read"] is None and target["readUsers"] is None:
+                    target["read"] = dom["read"]
+                    target["readUsers"] = dom.get("readUsers")
+                    inherited_domain = True
+                else:
+                    ext_origs = origins[did] - {did}
+                    same_dom = bool(ext_origs) and all(
+                        _domain_origin_compatible(domain_acl.get(o), dom) for o in ext_origs
+                    )
+                    if not same_dom:
+                        r_g, r_u = _bound_field_with_domain(
+                            target["read"], target["readUsers"], dom.get("read"), dom.get("readUsers")
+                        )
+                        target["read"] = r_g
+                        target["readUsers"] = r_u
+                        inherited_domain = True
+
+            dom_has_write = dom.get("write") is not None or dom.get("writeUsers") is not None
+            if not declares_write and dom_has_write:
+                if target["write"] is None and target["writeUsers"] is None:
+                    target["write"] = dom["write"]
+                    target["writeUsers"] = dom.get("writeUsers")
+                    inherited_domain = True
+                else:
+                    ext_origs = origins[did] - {did}
+                    same_dom = bool(ext_origs) and all(
+                        _domain_origin_compatible(domain_acl.get(o), dom) for o in ext_origs
+                    )
+                    if not same_dom:
+                        w_g, w_u = _bound_field_with_domain(
+                            target["write"], target["writeUsers"], dom.get("write"), dom.get("writeUsers")
+                        )
+                        target["write"] = w_g
+                        target["writeUsers"] = w_u
+                        inherited_domain = True
+
+            if dom.get("hidden") and not target["hidden"]:
+                target["hidden"] = True
+                inherited_domain = True
+
+            if inherited_domain:
+                target["domainFrom"] = tuple(dom.get("domainFrom") or ())
     return eff
 
 
 UNRESTRICTED = {"read": None, "write": None, "readUsers": None, "writeUsers": None,
-                "hidden": False, "explicit": False, "inheritedFrom": ()}
+                "hidden": False, "explicit": False, "inheritedFrom": (), "domainFrom": ()}
 
 
 # ---- decisions -------------------------------------------------------------
@@ -478,16 +557,28 @@ def can_write(cfg, principal, eff):
     return False
 
 
-def can_edit_acl(cfg, principal):
+def _principal_is_doc_admin(principal, doc_id, project=None):
+    """True when `principal` is a global admin or a Domain Admin covering `doc_id`."""
+    if getattr(principal, "admin", False):
+        return True
+    if doc_id is None:
+        return False
+    fn = getattr(principal, "is_admin_for_doc", None)
+    return bool(fn(doc_id, project)) if callable(fn) else False
+
+
+def can_edit_acl(cfg, principal, doc_id=None, project=None):
     """Whether this principal may CREATE or CHANGE an access block. Separate from
     write rights on purpose: an author who may edit a page must not be able to
     widen that page's own permissions."""
     if not cfg.enabled:
         return True
-    if principal.admin:
+    if getattr(principal, "admin", False):
         return True
     if not principal.authenticated:
         return False
+    if _principal_is_doc_admin(principal, doc_id, project):
+        return True
     return bool(principal.groups & frozenset(cfg.acl_editor_groups()))
 
 
@@ -517,12 +608,13 @@ class Gate:
     and the map path.
     """
 
-    __slots__ = ("cfg", "principal", "acl", "unrestricted", "ready")
+    __slots__ = ("cfg", "principal", "acl", "unrestricted", "ready", "project")
 
-    def __init__(self, cfg, principal, acl_map, ready=True):
+    def __init__(self, cfg, principal, acl_map, ready=True, project=None):
         self.cfg = cfg
         self.principal = principal
         self.acl = acl_map or {}
+        self.project = project
         # `ready` is whether the ACL map is AUTHORITATIVE - i.e. the index has
         # finished building and did not fail. An empty map means two completely
         # different things ("nothing is restricted" and "we do not know yet"), and
@@ -547,6 +639,8 @@ class Gate:
             # not the same as no rule. Callers turn this into a 503 while the
             # index builds, which is honest and temporary.
             return LOCKED
+        if _principal_is_doc_admin(self.principal, doc_id, self.project):
+            return FULL
         return visibility(self.cfg, self.principal, self.eff(doc_id))
 
     def can_read(self, doc_id):
@@ -561,8 +655,10 @@ class Gate:
     def can_write(self, doc_id):
         if not self.cfg.enabled:
             return True
-        if not self.ready and not self.principal.admin:
+        if not self.ready and not getattr(self.principal, "admin", False):
             return False
+        if _principal_is_doc_admin(self.principal, doc_id, self.project):
+            return True
         return can_write(self.cfg, self.principal, self.eff(doc_id))
 
 
@@ -578,7 +674,7 @@ def _redaction_block(spec):
     return "\n```%s\n%s\n```\n" % (REDACTED_LANG, json.dumps(payload, separators=(",", ":")))
 
 
-def redact_sections(cfg, principal, body):
+def redact_sections(cfg, principal, body, doc_id=None, project=None):
     """Remove every section this principal may not see, replacing each with a
     fenced ```wd-restricted``` notice.
 
@@ -587,7 +683,7 @@ def redact_sections(cfg, principal, body):
     filter would be decoration, not a control. Returns (text, redacted_count).
     """
     text = str(body)
-    if not cfg.enabled or principal.admin:
+    if not cfg.enabled or _principal_is_doc_admin(principal, doc_id, project):
         return text, 0
     header, text = split_header(text)
     count = [0]

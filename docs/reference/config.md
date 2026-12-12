@@ -265,9 +265,11 @@ accounts](Docs/how-to/accounts).
 
 ### Declaring groups
 
-`groups` maps a group name to its presentation. The name — the map key — is what
-you write in a document's `access` rule and what an administrator ticks in the
-accounts panel; it is matched case-insensitively.
+`groups` maps a group name to its seed presentation. The name — the map key —
+is matched case-insensitively. Seed groups declared here are merged with
+dynamic groups stored in `.webdoc-auth/groups.json`, where administrators can
+also create, edit (label, colour, description), assign members to, and delete
+non-protected groups directly in the Admin Console without restarting.
 
 | Field | Type | Meaning |
 | ----- | ---- | ------- |
@@ -275,14 +277,19 @@ accounts panel; it is matched case-insensitively.
 | `description` | string | Optional note, shown to administrators. |
 | `color` | string | A `#rgb` or `#rrggbb` colour for this group's band on the map. Anything that is not a literal hex colour is ignored — the value reaches the browser and is used in CSS. Omit it and a stable colour is derived from the name. |
 
-A group that is not declared here cannot be assigned to an account, so a typo in
-the accounts panel cannot silently create a group nothing grants.
+A group declared here (or created dynamically in `.webdoc-auth/groups.json`)
+must exist before it can be assigned to an account, so a typo in an editor or
+API payload cannot silently grant unintended membership. Configuration groups
+referenced by `adminGroups`, `defaultGroups`, `anonymousGroups`, `aclGroups`, or
+`writeGroups` are marked protected and cannot be deleted dynamically.
 
 ### Sessions, passwords and cookies
 
 | Field | Type | Default | Meaning |
 | ----- | ---- | ------- | ------- |
 | `usersFile` | string | `.webdoc-auth/users.json` | The account file, relative to the project root. The server refuses to start if it sits inside a served source folder. Keep it out of version control. |
+| `groupsFile` | string | `.webdoc-auth/groups.json` | Dynamic group store merged with seed `groups` at runtime (created/updated via Admin Console without server restart). Keep outside served sources. |
+| `domainsFile` | string | `.webdoc-auth/domains.json` | Project, source, and folder domain ACLs plus delegated Domain Admin assignments. Kept outside served sources. |
 | `tokensFile` | string | `.webdoc-auth/tokens.json` | Scoped Bearer API/MCP tokens store (hashes only). Kept outside served sources. |
 | `auditFile` | string | `.webdoc-auth/audit.jsonl` | Append-only JSONL security audit log (auth events, admin doc/ACL changes, deletes, restores, token events). |
 | `auditLog` | bool | `true` | Enable JSONL security audit logging. |
@@ -385,13 +392,25 @@ It also accepts two writes, so the app can save without a separate backend:
   `200` when it overwrites an existing one. Overwrites save a previous-revision
   snapshot under `.webdoc-history/`, and `DELETE` soft-deletes into
   `.webdoc-trash/`.
-- **Admin Console & Trash APIs** (when `auth.enabled` is true, administrators
-  only, CSRF-protected): `GET /api/admin/docs` lists all indexed documents with
-  declared and effective group/user ACLs; `POST /api/admin/docs/create`,
+- **Admin Console & Trash APIs** (when `auth.enabled` is true, for global
+  administrators and scoped Domain Administrators, CSRF-protected):
+  `GET /api/admin/docs` lists accessible indexed documents with declared and
+  effective group/user ACLs; `POST /api/admin/docs/create`,
   `POST /api/admin/docs/access`, and `POST /api/admin/docs/delete` create
   documents, update per-document group/user permissions atomically without
   altering the body, and soft-delete documents; `GET /api/trash/<source>` and
-  `POST /api/trash/<source>/restore` list and restore soft-deleted documents.
+  `POST /api/trash/<source>/restore` list and restore soft-deleted documents
+  within the administrator's scope; `GET /api/admin/groups` and
+  `POST /api/admin/groups/{create,update,delete,members}` manage dynamic access
+  groups stored in `.webdoc-auth/groups.json` (merged with `config.json` seed
+  groups, while protecting configured `adminGroups`, `defaultGroups`,
+  `anonymousGroups`, `aclGroups`, and `writeGroups`); and
+  `GET /api/admin/domains`, `POST /api/admin/domains/access`, and
+  `POST /api/admin/domains/admins` manage project-, source-, and folder-level
+  permissions plus delegated Domain Administrators stored in
+  `.webdoc-auth/domains.json`. Changes take effect immediately without
+  restarting the server (configurable paths: `auth.groupsFile` and
+  `auth.domainsFile`, defaulting next to `usersFile` in `.webdoc-auth/`).
 
 To let the library scale to tens of thousands of documents, the server also builds
 a lightweight **SQLite index** of each document's metadata, headings, in-body

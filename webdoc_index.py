@@ -28,7 +28,7 @@ from fnmatch import fnmatchcase
 
 import webdoc_access
 
-SCHEMA_VERSION = 12  # rebuild once: add readUsers/writeUsers per-user document ACL columns
+SCHEMA_VERSION = 13  # rebuild once: add domain_from_json for domain-inherited ACLs
 
 # ---- extraction regexes (ported from the client) ---------------------------
 META_RE = re.compile(r'^﻿?\s*<!--\s*meta\b(?!\s+(?:start|end)\b)(.*?)-->\s*', re.I | re.S)
@@ -468,10 +468,13 @@ class Index:
     """The SQLite-backed site index. Thread-safe: one connection per thread (WAL),
     a single write lock. Reconcile is incremental (mtime,size + config hash)."""
 
-    def __init__(self, here, sources, index_body=False, index_dir=None, propagate_via=('next',)):
+    def __init__(self, here, sources, index_body=False, index_dir=None, propagate_via=('next',),
+                 project_name='default', domain_provider=None):
         self.here = here
         self.sources = sources           # [{name, path, component}]
         self.index_body = index_body
+        self.project_name = project_name or 'default'
+        self.domain_provider = domain_provider
         # Which meta relations an access lock travels along. 'next' (Recommended
         # next) is the default and the one the feature is specified around;
         # 'assumes' can be added so a lock also follows prerequisite edges.
@@ -576,7 +579,7 @@ class Index:
                   doc_id TEXT PRIMARY KEY, read_json TEXT, write_json TEXT,
                   read_users_json TEXT, write_users_json TEXT,
                   hidden INTEGER NOT NULL DEFAULT 0, explicit INTEGER NOT NULL DEFAULT 0,
-                  inherited_json TEXT);
+                  inherited_json TEXT, domain_from_json TEXT);
                 -- Which documents REFERENCE each non-document file (an image, a
                 -- report). A file carries no metadata of its own, so the pages
                 -- that use it are the only honest signal of who it belongs to.
@@ -760,20 +763,22 @@ class Index:
                 edges.append((r['to_raw'], r['from_id']))
             else:
                 edges.append((r['from_id'], r['to_raw']))
-        eff = webdoc_access.compute_effective(explicit, edges, ids)
+        domain_acl = self.domain_provider(self.project_name, ids) if self.domain_provider else None
+        eff = webdoc_access.compute_effective(explicit, edges, ids, domain_acl=domain_acl)
         rows = [(d, json.dumps(list(v['read'])) if v['read'] is not None else None,
                  json.dumps(list(v['write'])) if v['write'] is not None else None,
                  json.dumps(list(v['readUsers'])) if v.get('readUsers') is not None else None,
                  json.dumps(list(v['writeUsers'])) if v.get('writeUsers') is not None else None,
                  1 if v['hidden'] else 0, 1 if v['explicit'] else 0,
-                 json.dumps(list(v['inheritedFrom'])) if v['inheritedFrom'] else None)
+                 json.dumps(list(v['inheritedFrom'])) if v['inheritedFrom'] else None,
+                 json.dumps(list(v['domainFrom'])) if v.get('domainFrom') else None)
                 for d, v in eff.items()
                 if (v['read'] is not None or v['write'] is not None
                     or v.get('readUsers') is not None or v.get('writeUsers') is not None
                     or v['hidden'])]
         if rows:
-            c.executemany('INSERT INTO doc_access_eff(doc_id,read_json,write_json,read_users_json,write_users_json,hidden,explicit,inherited_json)'
-                          ' VALUES(?,?,?,?,?,?,?,?)', rows)
+            c.executemany('INSERT INTO doc_access_eff(doc_id,read_json,write_json,read_users_json,write_users_json,hidden,explicit,inherited_json,domain_from_json)'
+                          ' VALUES(?,?,?,?,?,?,?,?,?)', rows)
         # NOTE: the in-memory ACL cache is deliberately NOT dropped here. These
         # rows are not committed yet, so a reader that refilled the cache now
         # would read the OLD rows and re-cache them - a stale, possibly more
@@ -916,6 +921,34 @@ class Index:
             c.commit()
             self._invalidate_acl()
 
+    def recompute_access(self):
+        """Rebuild effective ACLs immediately when domain policies change."""
+        with self._wlock:
+            if self.state != 'ready':
+                return
+            c = self._conn()
+            ids = {r['id'] for r in c.execute('SELECT id FROM doc')}
+            self._recompute_access(c, ids)
+            self.generation += 1
+            c.commit()
+            self._invalidate_acl()
+
+    def docs_referencing_group(self, group_name):
+        """Return document IDs whose declared or section ACL mentions `group_name`."""
+        g = str(group_name or '').strip().casefold()
+        if not g:
+            return []
+        c = self._conn()
+        out = []
+        for r in c.execute('SELECT doc_id, groups_json FROM doc_access ORDER BY doc_id'):
+            try:
+                groups = [str(x).strip().casefold() for x in json.loads(r['groups_json'] or '[]')]
+            except ValueError:
+                continue
+            if g in groups:
+                out.append(r['doc_id'])
+        return out
+
     # -- access control --
     def _invalidate_acl(self):
         """Drop the cached effective-ACL map. Call AFTER the commit that changed
@@ -940,7 +973,7 @@ class Index:
         m = {}
         try:
             c = self._conn()
-            for r in c.execute('SELECT doc_id,read_json,write_json,read_users_json,write_users_json,hidden,explicit,inherited_json FROM doc_access_eff'):
+            for r in c.execute('SELECT doc_id,read_json,write_json,read_users_json,write_users_json,hidden,explicit,inherited_json,domain_from_json FROM doc_access_eff'):
                 m[r['doc_id']] = {
                     'read': tuple(json.loads(r['read_json'])) if r['read_json'] else None,
                     'write': tuple(json.loads(r['write_json'])) if r['write_json'] else None,
@@ -948,6 +981,7 @@ class Index:
                     'writeUsers': tuple(json.loads(r['write_users_json'])) if r['write_users_json'] else None,
                     'hidden': bool(r['hidden']), 'explicit': bool(r['explicit']),
                     'inheritedFrom': tuple(json.loads(r['inherited_json'])) if r['inherited_json'] else (),
+                    'domainFrom': tuple(json.loads(r['domain_from_json'])) if r['domain_from_json'] else (),
                 }
         except (sqlite3.DatabaseError, ValueError):
             return m          # a broken ACL table must not become "everything is public"
@@ -971,8 +1005,8 @@ class Index:
         except ValueError:
             return None
 
-    def admin_list_docs(self):
-        """All indexed documents with their declared and effective ACLs (administrators only)."""
+    def admin_list_docs(self, filter_fn=None):
+        """All indexed documents (optionally filtered by `filter_fn(doc_id)`) with declared and effective ACLs."""
         c = self._conn()
         acl = self.access_map()
         declared_map = {}
@@ -985,6 +1019,8 @@ class Index:
         out = []
         for r in c.execute('SELECT id, source, rel, title, description, mtime_ns, size FROM doc ORDER BY source, id_lc'):
             did = r['id']
+            if filter_fn is not None and not filter_fn(did):
+                continue
             eff = acl.get(did)
             eff_out = {
                 'read': list(eff['read']) if (eff and eff.get('read') is not None) else None,
@@ -994,6 +1030,7 @@ class Index:
                 'hidden': bool(eff['hidden']) if eff else False,
                 'explicit': bool(eff['explicit']) if eff else False,
                 'inheritedFrom': list(eff['inheritedFrom']) if eff else [],
+                'domainFrom': list(eff.get('domainFrom') or ()) if eff else [],
             }
             out.append({
                 'id': did,

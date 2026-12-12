@@ -90,7 +90,7 @@
 /* app/svelte/Modal.svelte (.modal-wide), AccountPanel.svelte (.auth-who,
    .auth-pw), AdminPanel.svelte (.admin-list) and UserRow.svelte (.admin-row and
    below). .auth-badge is shared by the account panel and the row. */
-.modal-wide { width: min(880px, 95vw); }
+.modal-wide { width: min(980px, 95vw); }
 .auth-panel-body { max-height: min(68vh, 620px); overflow: auto; padding-right: 4px; }
 .auth-who { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .auth-who-name { font-size: 16px; font-weight: 600; }
@@ -335,3 +335,110 @@
 .admin-perm-col { display: flex; flex-direction: column; gap: 6px; }
 .admin-user-picks { display: flex; flex-wrap: wrap; gap: 8px 12px; }
 .admin-hide-toggle { margin-top: 4px; }
+
+/* ---- Admin Console enrichment: Domains, Dynamic Groups, Project Filter ---- */
+.admin-header-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 10px; font-size: 12px;
+}
+.admin-header-scopes { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.admin-tab-count {
+  display: inline-block; margin-left: 4px; padding: 1px 6px;
+  border-radius: 999px; font-size: 10.5px; font-weight: 600;
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+  color: var(--muted);
+}
+.admin-tab.is-active .admin-tab-count {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  color: var(--accent);
+}
+.admin-select {
+  padding: 5px 9px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--fg); font: inherit; font-size: 12.5px;
+}
+.admin-filter-group { display: inline-flex; gap: 4px; }
+.admin-filter-group .btn.is-active,
+.admin-preset-bar .btn.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.admin-stats { font-size: 12px; color: var(--muted); margin: 0 0 10px; }
+.admin-create-card {
+  border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px;
+  margin: 0 0 12px; background: var(--surface);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.admin-create-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px;
+}
+.admin-textarea {
+  width: 100%; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--fg); font: inherit; font-size: 12.5px; resize: vertical;
+}
+.admin-doc-link {
+  background: none; border: 0; padding: 0; font: inherit; font-weight: 600;
+  color: var(--accent); cursor: pointer; text-align: left;
+}
+.admin-doc-link:hover { text-decoration: underline; }
+.admin-doc-title { font-weight: 600; }
+
+/* Domain hierarchy cards */
+.admin-domain-list { display: flex; flex-direction: column; gap: 12px; }
+.admin-domain-card {
+  border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+  background: var(--surface); display: flex; flex-direction: column; gap: 8px;
+}
+.admin-domain-children {
+  display: flex; flex-direction: column; gap: 8px; margin-top: 4px;
+  padding-left: 12px; border-left: 2px solid var(--border);
+}
+.admin-domain-child {
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  background: var(--bg); display: flex; flex-direction: column; gap: 6px;
+}
+.admin-domain-folder {
+  border: 1px dashed var(--border); border-radius: 6px; padding: 8px 10px;
+  margin-top: 4px; display: flex; flex-direction: column; gap: 6px;
+}
+.admin-scope-pill {
+  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 600; letter-spacing: .03em;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.admin-scope-pill.is-source {
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg);
+  border-color: var(--border);
+}
+.admin-scope-pill.is-folder {
+  background: transparent;
+  color: var(--muted);
+  border-style: dashed;
+}
+.admin-domain-chip {
+  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
+  font-size: 11px; background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--fg); border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.admin-domain-scopes { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.admin-user-chip.is-admin-chip {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent); font-weight: 600;
+}
+
+/* Dynamic groups & shared access editor refinements */
+.admin-color-row { display: flex; align-items: center; gap: 6px; }
+.admin-color-swatch {
+  width: 34px; height: 30px; padding: 2px; border: 1px solid var(--border);
+  border-radius: 6px; background: transparent; cursor: pointer; flex: 0 0 auto;
+}
+.admin-group-preview { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.admin-enclosing-note {
+  padding: 7px 10px; border-radius: 6px; margin: 4px 0 8px;
+  border-left: 3px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.admin-search-compact { max-width: 280px; margin-bottom: 6px; }

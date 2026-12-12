@@ -406,7 +406,9 @@ def _tool_visible(spec, handler, token):
         return False
     if spec.get("adminOnly") and not handler.principal.admin:
         return False
-    if spec.get("aclOnly") and not webdoc_access.can_edit_acl(cfg, handler.principal):
+    if spec.get("aclOnly") and not (
+        webdoc_access.can_edit_acl(cfg, handler.principal) or bool(handler.principal.domain_scopes)
+    ):
         return False
     if spec.get("runsOnly") and handler.runs is None:
         return False
@@ -437,7 +439,7 @@ def _select_mcp_project(handler, token, requested_project=None, source_hint=None
     cfg = handler.config["auth"]
     ready = bool(handler.index) and handler.index.state == "ready"
     acl = handler.index.access_map() if (cfg.enabled and ready) else {}
-    handler.gate = webdoc_access.Gate(cfg, handler.principal, acl, ready=ready or not cfg.enabled)
+    handler.gate = webdoc_access.Gate(cfg, handler.principal, acl, ready=ready or not cfg.enabled, project=project["name"])
     return True, None
 
 
@@ -496,7 +498,10 @@ def _read_doc_payload(handler, src, fspath, doc_id):
     if cfg.enabled:
         text = raw.decode("utf-8-sig", "replace")
         text = webdoc_access.neutralise_forged_notices(text)
-        text, redacted_count = webdoc_access.redact_sections(cfg, handler.principal, text)
+        proj_name = handler._project_name() if hasattr(handler, "_project_name") else None
+        text, redacted_count = webdoc_access.redact_sections(
+            cfg, handler.principal, text, doc_id=doc_id, project=proj_name
+        )
         served_bytes = text.encode("utf-8")
     else:
         text = raw.decode("utf-8-sig", "replace")
@@ -708,7 +713,10 @@ def _dispatch_tool(handler, token, name, args):
         redacted = 0
         if cfg.enabled:
             text = webdoc_access.neutralise_forged_notices(text)
-            text, redacted = webdoc_access.redact_sections(cfg, handler.principal, text)
+            proj_name = handler._project_name() if hasattr(handler, "_project_name") else None
+            text, redacted = webdoc_access.redact_sections(
+                cfg, handler.principal, text, doc_id=doc_id, project=proj_name
+            )
         return _tool_ok({
             "id": doc_id, "revision": rev, "redactedSections": redacted,
             "untrustedDocumentContent": True, "content": text,
@@ -790,6 +798,14 @@ def _dispatch_tool(handler, token, name, args):
                             unknown = [g for g in norm if known and g not in known]
                             if unknown:
                                 return _tool_err("unknown access group(s): " + ", ".join(unknown), 400), "deny"
+                    if not handler.principal.admin:
+                        known_users = {webdoc_auth.normalize_username(u["username"]) for u in handler.users.list_users()}
+                        for field in ("readUsers", "writeUsers"):
+                            if field in access_val and access_val[field] is not None:
+                                uvals = access_val[field] if isinstance(access_val[field], list) else [access_val[field]]
+                                unknown_u = [u for u in uvals if webdoc_auth.normalize_username(u) not in known_users]
+                                if unknown_u:
+                                    return _tool_err("unknown user(s): " + ", ".join(str(x) for x in unknown_u), 400), "deny"
                 with open(fspath, encoding="utf-8-sig") as fh:
                     disk_text = fh.read()
                 try:
@@ -971,11 +987,16 @@ def handle_mcp_request(handler):
                        token_id=token_ctx.id, outcome="deny", detail={"reason": "user_disabled"})
         return handler._json(401, {"error": "Token owner account is unavailable"})
 
-    handler.principal = webdoc_auth.make_principal(cfg, user_rec, auth_method="mcp_token", token=token_ctx)
+    dom_store = getattr(handler, "domains", None)
+    dom_scopes = dom_store.admin_scopes_for(user_rec["username"]) if dom_store else ()
+    handler.principal = webdoc_auth.make_principal(
+        cfg, user_rec, auth_method="mcp_token", token=token_ctx, domain_scopes=dom_scopes
+    )
     handler.session = None
     ready = bool(handler.index) and handler.index.state == "ready"
     acl = handler.index.access_map() if (cfg.enabled and ready) else {}
-    handler.gate = webdoc_access.Gate(cfg, handler.principal, acl, ready=ready or not cfg.enabled)
+    proj_name = handler._project_name() if hasattr(handler, "_project_name") else None
+    handler.gate = webdoc_access.Gate(cfg, handler.principal, acl, ready=ready or not cfg.enabled, project=proj_name)
 
     # Per-token overall call rate limit.
     if handler.mcp_call_limiter is not None:

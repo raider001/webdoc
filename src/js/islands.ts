@@ -59,8 +59,8 @@ export interface IslandModule {
   mountSignInWall: (target: Element, opts: { onSignedIn: () => void }) => void;
   /** the header button's contents only */
   mountAccountButton: (target: Element) => void;
-  openAccountPanel: (opts: { onSignOut: () => void, onOpenAdmin?: (tab?: 'docs' | 'accounts' | 'trash') => void }) => void;
-  openAdminPanel: (opts?: { initialTab?: 'docs' | 'accounts' | 'trash', onNavigate?: (id: string) => void, onDocsChanged?: () => void }) => void;
+  openAccountPanel: (opts: { onSignOut: () => void, onOpenAdmin?: (tab?: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash') => void }) => void;
+  openAdminPanel: (opts?: { initialTab?: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash', onNavigate?: (id: string) => void, onDocsChanged?: () => void, onAuthChanged?: () => void }) => void;
   mountRestrictedPage: (target: Element, docId: string, detail: Record<string, unknown>, opts: { onSignIn: () => void }) => { destroy: () => void };
   mountRestrictedSection: (target: Element, spec: Record<string, unknown>) => { destroy: () => void };
   mountGroupChip: (target: Element, name: string, opts?: { small?: boolean, title?: string }) => { destroy: () => void };

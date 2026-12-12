@@ -67,28 +67,46 @@ account — reasonable behind a VPN, not on the open internet. Two alternatives:
 - `"requireApproval": true` — people may register, but the account is created
   disabled and cannot sign in until an administrator enables it.
 
-## 4. Manage documents, permissions, accounts and trash
+## 4. Manage domains, groups, documents, accounts and trash
 
 Click the **Admin** button in the header (or click your account initials and
-choose **Admin Console…**). The console has three tabs:
+choose **Admin Console…**). Global administrators see five tabs, while
+delegated **Domain Administrators** see the four tabs scoped to their assigned
+projects, sources, or folders (without **Accounts**):
 
-- **Documents & Permissions:** Click **+ New document** to create a Markdown
-  page in any writable source with initial group or per-user access rules, or
-  click **Permissions** on any existing document to assign **Read** and
-  **Write** groups, grant individual users (`readUsers` / `writeUsers`), toggle
-  **Admins only**, or tick **Hide completely**. Permission updates preserve the
-  document body and record a revision snapshot automatically. You can also
-  soft-delete documents into Trash from the same list.
-- **Accounts:** Each row is one person: tick the groups they belong to, and use
-  the switches on the right for **Administrator** and **Disabled**, or reset
-  passwords and TOTP 2FA. **Add an account…** creates one directly, which is how
-  you add people with registration closed.
-- **Trash:** View soft-deleted documents per source and restore any document
-  back to its original location.
+- **Projects & Domains:** Configure hierarchical access policies (`read`,
+  `write`, `readUsers`, `writeUsers`, and `hidden`) at the **Project**,
+  **Source**, or **Folder prefix** level (stored in `.webdoc-auth/domains.json`).
+  Global administrators can also delegate or revoke scoped **Domain Admins** per
+  project, source, or folder. Access rules cascade from
+  `Project → Source → Folder → Document`, and Domain Administrators cannot widen
+  permissions beyond enclosing domain restrictions or disable inheritance
+  (`inherit: false`) inside a restricted domain.
+- **Documents & Permissions:** Switch projects, filter by source or restriction
+  status, click **+ New document** to create a Markdown page in any writable
+  source inside your scope, or click **Permissions** on any document to inspect
+  enclosing domain bounds and update `read`/`write` groups, individual users,
+  **Admins only**, or **Hide completely** atomically without modifying the body.
+  You can also soft-delete documents into Trash from the same list.
+- **Groups:** Create, edit (`label`, validated `#rgb`/`#rrggbb` `color`,
+  `description`), assign members to, and delete non-protected user groups live
+  in `.webdoc-auth/groups.json` without restarting the server. Groups referenced in
+  `adminGroups`, `defaultGroups`, `anonymousGroups`, `aclGroups`, or
+  `writeGroups` are protected from deletion, and Domain Admins can manage only
+  groups owned by their domain. Deleting a group strips it from all users,
+  revokes affected sessions immediately, and leaves referencing doc/domain ACLs
+  fail-closed (reporting all references).
+- **Accounts:** *(Global administrators only)* Each row is one person: tick the
+  groups they belong to, view delegated Domain Admin scopes, and use the switches
+  on the right for **Administrator** and **Disabled**, or reset passwords and
+  TOTP 2FA. **+ Add account** creates one directly when registration is closed.
+- **Trash:** View soft-deleted documents per project and writable source (filtered
+  to the administrator's domain scope) and restore documents back to their
+  original location.
 
-Account changes take effect immediately, not at the next sign-in: altering
-someone's groups, disabling them or resetting their password ends every session
-they have open.
+Account and group-membership changes take effect immediately, not at the next
+sign-in: altering someone's groups, disabling them, or resetting their password
+ends affected sessions immediately.
 
 Two things the console will not let you do, because both are one-way doors:
 demote or disable the last administrator, and delete the account you are signed

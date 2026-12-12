@@ -19,25 +19,26 @@
 <script lang="ts">
   import { color as dotColor } from './actions/color.js';
   import { groupColor, groupLabel } from '/js/auth.js';
+  import { authView } from './stores/auth.svelte.js';
 
-  /**
-   * `title` is the chip's tooltip, used by the map legend to explain what a
-   * group is; it is undefined almost everywhere else, and an undefined attribute
-   * is simply not rendered.
-   */
   type Props = {
     name: string;
     small?: boolean;
     title?: string;
+    labelOverride?: string;
+    colorOverride?: string | null;
   };
 
-  let { name, small = false, title = undefined }: Props = $props();
+  let { name, small = false, title = undefined, labelOverride = undefined, colorOverride = undefined }: Props = $props();
 
-  // Derived, not computed once: the label comes from config.json's group list,
-  // which arrives with /api/auth/me - so a chip drawn before the policy landed
-  // would otherwise keep showing the raw group name forever.
-  const color = $derived(groupColor(name));
-  const label = $derived(groupLabel(name));
+  const color = $derived.by(() => {
+    void authView.groupsVersion;
+    return colorOverride || groupColor(name);
+  });
+  const label = $derived.by(() => {
+    void authView.groupsVersion;
+    return labelOverride || groupLabel(name);
+  });
 </script>
 
 <span class="group-chip" class:is-small={small} {title}><span class="group-dot" use:dotColor={color}></span>{label}</span>

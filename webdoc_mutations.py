@@ -11,6 +11,7 @@ import uuid
 
 import webdoc_access
 import webdoc_auth
+import webdoc_domains
 import webdoc_index
 import webdoc_mail
 import webdoc_tokens
@@ -318,6 +319,27 @@ class MutationHandler:
                 return False
             probe = probe.rsplit("/", 1)[0]
 
+    def _user_groups_for_boundary(self, username):
+        cfg = self.config["auth"]
+        rec = self.users.get(username) if self.users else None
+        if not rec:
+            return (), False
+        groups = webdoc_auth.normalize_groups(rec.get("groups"))
+        is_admin = bool(rec.get("admin")) or cfg.is_admin_groups(groups)
+        return groups, is_admin
+
+    def _check_doc_enclosing_domain(self, doc_id, proposed_access):
+        if self.principal.admin:
+            return None
+        dom_store = getattr(self, "domains", None)
+        if not dom_store:
+            return None
+        pmap = dom_store.policies_map()
+        enc = webdoc_domains.enclosing_boundary_for_doc(
+            pmap, self._project_name(), doc_id, self.principal.domain_scopes
+        )
+        return webdoc_domains.check_not_widening(proposed_access, enc, self._user_groups_for_boundary)
+
     def _check_write_policy(self, doc_id, fspath, body):
         """Authorise one document write.
 
@@ -333,6 +355,7 @@ class MutationHandler:
             return None
         if webdoc_index is None:
             return 503, {"error": "document parsing is unavailable; writes are refused"}
+        proj_name = self._project_name()
         vis = self.gate.visibility(doc_id)
         if vis == webdoc_access.HIDDEN:
             return 404, {"error": "not found"}
@@ -357,12 +380,12 @@ class MutationHandler:
         except OSError:
             old_text = None
 
-        can_acl = webdoc_access.can_edit_acl(cfg, self.principal)
+        can_acl = webdoc_access.can_edit_acl(cfg, self.principal, doc_id=doc_id, project=proj_name)
         if self.principal.token is not None:
             can_acl = can_acl and self.principal.token.has_scope("acl:write")
 
         if old_text is not None:
-            _r, withheld = webdoc_access.redact_sections(cfg, self.principal, old_text)
+            _r, withheld = webdoc_access.redact_sections(cfg, self.principal, old_text, doc_id=doc_id, project=proj_name)
             if withheld:
                 return 403, {
                     "error": "This page contains %d section(s) you are not cleared to see, "
@@ -401,15 +424,25 @@ class MutationHandler:
                     "requiresGroups": sorted(cfg.acl_editor_groups()),
                 }
 
-        if new_sig != old_sig and not can_acl:
-            return 403, {
-                "error": "Changing who can see this page needs access-management rights.",
-                "aclChange": True,
-                "requiresGroups": sorted(cfg.acl_editor_groups()),
-            }
+        if new_sig != old_sig:
+            if not can_acl:
+                return 403, {
+                    "error": "Changing who can see this page needs access-management rights.",
+                    "aclChange": True,
+                    "requiresGroups": sorted(cfg.acl_editor_groups()),
+                }
+            werr = self._check_doc_enclosing_domain(doc_id, webdoc_access.doc_access_from_meta(new_meta))
+            if werr:
+                return 403, {"error": werr, "aclChange": True}
 
-        # F-05: Prevent non-admin aclGroups escalation via monotonic-union `next`/`assumes` edges.
+        # F-05: Prevent non-admin aclGroups / domain-admin escalation via monotonic-union `next`/`assumes` edges.
         if not self.principal.admin and self.index:
+            doc_is_restricted = bool(
+                eff.get("read") is not None or eff.get("write") is not None
+                or eff.get("readUsers") is not None or eff.get("writeUsers") is not None
+                or eff.get("hidden") or webdoc_access.doc_access_from_meta(new_meta)
+            )
+            caller_dom_admin = self.principal.is_admin_for_doc(doc_id, proj_name)
             for field in ("next", "assumes"):
                 old_targets = set(str(v) for v in (old_meta.get(field) or []))
                 new_targets = set(str(v) for v in (new_meta.get(field) or []))
@@ -418,6 +451,11 @@ class MutationHandler:
                     if canon_t and (not self.gate.can_read(canon_t) or not self.gate.can_write(canon_t)):
                         return 403, {
                             "error": "Cannot add a propagation link targeting a page you cannot read and edit.",
+                            "aclChange": True,
+                        }
+                    if canon_t and doc_is_restricted and caller_dom_admin and not self.principal.is_admin_for_doc(canon_t, proj_name):
+                        return 403, {
+                            "error": "Cannot add a propagation link targeting a page outside your administered domain.",
                             "aclChange": True,
                         }
 
@@ -682,14 +720,15 @@ class MutationHandler:
                 text = fh.read()
         except OSError:
             return 404, {"error": "not found"}
-        _r, withheld = webdoc_access.redact_sections(cfg, self.principal, text)
+        proj_name = self._project_name()
+        _r, withheld = webdoc_access.redact_sections(cfg, self.principal, text, doc_id=doc_id, project=proj_name)
         if withheld:
             return 403, {
                 "error": "This page contains sections you are not cleared to see, so it cannot be deleted here.",
                 "redactedSections": withheld,
             }
         eff = self.gate.eff(doc_id)
-        can_acl = webdoc_access.can_edit_acl(cfg, self.principal)
+        can_acl = webdoc_access.can_edit_acl(cfg, self.principal, doc_id=doc_id, project=proj_name)
         if self.principal.token is not None:
             can_acl = can_acl and self.principal.token.has_scope("acl:write")
         # F-05: Protect read, write, user ACL, AND hidden restricted pages on delete.
@@ -782,13 +821,23 @@ class MutationHandler:
                 return self._json(500, {"error": "request failed"})
         return self._json(200, {"ok": True, "id": doc_id, "deleted": True, "trashId": trash_id})
 
-    # -- Trash restore (admin only) ------------------------------------------
+    # -- Trash restore (global admin or scoped domain admin) ------------------
+    def _source_admin_overlap(self, source_name):
+        if self.principal.admin:
+            return True
+        proj_name = self._project_name()
+        src_scope = {"type": "source", "project": proj_name, "source": source_name}
+        return any(webdoc_domains.scopes_overlap(s, src_scope) for s in self.principal.domain_scopes)
+
     def _trash_list(self, source_name):
-        if not self.config["auth"].enabled or not self.principal.admin:
+        if not self._require_any_admin():
             return self._json(403, {"error": "administrators only"})
         src = self._source(source_name.strip("/"))
         if not src:
             return self._not_found()
+        if not self._source_admin_overlap(src["name"]):
+            return self._json(403, {"error": "outside your administered domain"})
+        proj_name = self._project_name()
         tdir = os.path.join(src["path"], TRASH_DIR)
         items = []
         if os.path.isdir(tdir):
@@ -796,17 +845,26 @@ class MutationHandler:
                 meta_path = os.path.join(tdir, entry, "meta.json")
                 try:
                     with open(meta_path, encoding="utf-8") as fh:
-                        items.append(json.load(fh))
+                        item = json.load(fh)
                 except (OSError, ValueError):
                     continue
+                if not self.principal.admin:
+                    doc_id = str(item.get("id") or "")
+                    if not doc_id and item.get("rel"):
+                        doc_id = src["name"] + "/" + re.sub(r"\.md$", "", str(item["rel"]), flags=re.I)
+                    if not self.principal.is_admin_for_doc(doc_id, proj_name):
+                        continue
+                items.append(item)
         return self._json(200, {"items": items})
 
     def _trash_restore_core(self, source_name, trash_id):
-        if not self.principal.admin:
+        if not self._require_any_admin():
             return 403, {"error": "administrators only"}
         src = self._source(source_name.strip("/"))
         if not src:
             return 404, {"error": "unknown source"}
+        if not self._source_admin_overlap(src["name"]):
+            return 403, {"error": "outside your administered domain"}
         if src.get("readOnly"):
             return 403, {"error": "source is read-only"}
         if not re.fullmatch(r"[0-9T]+Z_[a-f0-9]{8}", str(trash_id or "")):
@@ -827,11 +885,22 @@ class MutationHandler:
         dst = safe_join(src["path"], rel)
         if not dst:
             return 400, {"error": "invalid restore destination"}
+        doc_id = src["name"] + "/" + rel[:-3]
+        if not self.principal.admin and not self.principal.is_admin_for_doc(doc_id, self._project_name()):
+            return 403, {"error": "outside your administered domain"}
         with self.write_lock:
             if os.path.exists(dst):
                 return 409, {"error": "a document already exists at that path"}
             with open(content_path, "rb") as fh:
                 data = fh.read()
+            if not self.principal.admin:
+                try:
+                    t_meta, _ = webdoc_index.split_meta(data.decode("utf-8-sig", "replace"))
+                    werr = self._check_doc_enclosing_domain(doc_id, webdoc_access.doc_access_from_meta(t_meta))
+                    if werr:
+                        return 403, {"error": werr}
+                except Exception:
+                    pass
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             tmp = "%s.%d.tmp" % (dst, threading.get_ident())
             with open(tmp, "wb") as fh:
@@ -847,7 +916,6 @@ class MutationHandler:
                 pass
             if self.index:
                 self.index.update_doc(src["name"], rel, data.decode("utf-8", "replace"))
-        doc_id = src["name"] + "/" + rel[:-3]
         self._audit("doc.restore", resource=doc_id, outcome="allow", detail={"trashId": trash_id})
         return 200, {"ok": True, "id": doc_id, "restored": True}
 
@@ -872,7 +940,7 @@ class MutationHandler:
         if not isinstance(raw_access, dict):
             return None, "access must be an object or null"
 
-        known_groups = set(cfg.known_groups())
+        known_groups = self._visible_group_names() if not self.principal.admin else set(cfg.known_groups())
         known_users = {webdoc_auth.normalize_username(u["username"]) for u in self.users.list_users()}
 
         def clean_group_list(val, field):
@@ -972,8 +1040,7 @@ class MutationHandler:
         return header + rest.lstrip("\r\n")
 
     def _admin_docs_post(self, action):
-        cfg = self.config["auth"]
-        if not (cfg.enabled and self.principal.admin):
+        if not self._require_any_admin():
             return self._json(403, {"error": "administrators only"})
         if self._acl_blocked():
             return self._not_ready()
@@ -982,6 +1049,7 @@ class MutationHandler:
         body = self._read_json(self.config.get("maxDocBodyBytes", MAX_DOC_BODY))
         if body is None or not isinstance(body, dict):
             return self._json(400, {"error": "invalid request"})
+        proj_name = self._project_name()
 
         if action == "create":
             src_name = str(body.get("source") or "").strip()
@@ -1005,9 +1073,17 @@ class MutationHandler:
             fspath = safe_join(src["path"], rel_md)
             if not fspath:
                 return self._json(400, {"error": "invalid document path"})
+            doc_id = src_name + "/" + "/".join(parts)
+            if not self.principal.is_admin_for_doc(doc_id, proj_name):
+                self._audit("admin.doc.create", resource=doc_id, outcome="deny")
+                return self._json(403, {"error": "outside your administered domain"})
             access_obj, err = self._clean_access_payload(body.get("access"))
             if err:
                 return self._json(400, {"error": err})
+            werr = self._check_doc_enclosing_domain(doc_id, access_obj)
+            if werr:
+                self._audit("admin.doc.create", resource=doc_id, outcome="deny")
+                return self._json(403, {"error": werr})
             doc_title = title or parts[-1].replace("-", " ").replace("_", " ").strip().title()
             meta = {"title": doc_title}
             if access_obj is not None:
@@ -1023,7 +1099,6 @@ class MutationHandler:
             disk_quota = int(self.config.get("maxSourceDiskBytes", 512 * 1024 * 1024))
             if disk_quota > 0 and _source_disk_usage(src["path"], disk_quota) + len(data_bytes) > disk_quota:
                 return self._json(413, {"error": "source storage quota exceeded"})
-            doc_id = src_name + "/" + "/".join(parts)
             with self.write_lock:
                 if os.path.exists(fspath) or self.index.canonical_id(doc_id):
                     return self._json(409, {"error": f"Document '{doc_id}' already exists."})
@@ -1038,9 +1113,16 @@ class MutationHandler:
 
         if action == "access":
             raw_id = str(body.get("id") or "").strip().strip("/")
+            # Check domain scope BEFORE index existence lookup to prevent cross-domain hidden oracle.
+            if not self.principal.admin and not self.principal.is_admin_for_doc(raw_id, proj_name):
+                self._audit("admin.doc.access", resource=raw_id, outcome="deny")
+                return self._json(403, {"error": "outside your administered domain"})
             canon = self.index.canonical_id(raw_id)
             if not canon:
                 return self._json(404, {"error": "document not found"})
+            if not self.principal.is_admin_for_doc(canon, proj_name):
+                self._audit("admin.doc.access", resource=canon, outcome="deny")
+                return self._json(403, {"error": "outside your administered domain"})
             src_name, _, rel_no_md = canon.partition("/")
             src = self._source(src_name)
             if not src:
@@ -1056,6 +1138,10 @@ class MutationHandler:
             access_obj, err = self._clean_access_payload(body.get("access"))
             if err:
                 return self._json(400, {"error": err})
+            werr = self._check_doc_enclosing_domain(canon, access_obj)
+            if werr:
+                self._audit("admin.doc.access", resource=canon, outcome="deny")
+                return self._json(403, {"error": werr})
             with self.write_lock:
                 try:
                     with open(fspath, encoding="utf-8-sig") as fh:
@@ -1078,9 +1164,15 @@ class MutationHandler:
 
         if action == "delete":
             raw_id = str(body.get("id") or "").strip().strip("/")
+            if not self.principal.admin and not self.principal.is_admin_for_doc(raw_id, proj_name):
+                self._audit("admin.doc.delete", resource=raw_id, outcome="deny")
+                return self._json(403, {"error": "outside your administered domain"})
             canon = self.index.canonical_id(raw_id)
             if not canon:
                 return self._json(404, {"error": "document not found"})
+            if not self.principal.is_admin_for_doc(canon, proj_name):
+                self._audit("admin.doc.delete", resource=canon, outcome="deny")
+                return self._json(403, {"error": "outside your administered domain"})
             src_name, _, rel_no_md = canon.partition("/")
             src = self._source(src_name)
             if not src:
@@ -1104,6 +1196,249 @@ class MutationHandler:
 
         return self._json(404, {"error": "unknown admin document action"})
 
+    # -- Dynamic Groups Administration ---------------------------------------
+    def _admin_groups_post(self, action):
+        if not self._require_any_admin():
+            return self._json(403, {"error": "administrators only"})
+        cfg = self.config["auth"]
+        gstore = getattr(self, "groups", None) or cfg.group_store
+        if gstore is None:
+            return self._json(503, {"error": "group management is unavailable"})
+        body = self._read_json(MAX_AUTH_BODY)
+        if body is None or not isinstance(body, dict):
+            return self._json(400, {"error": "invalid request"})
+        root_cfg = type(self).config
+        projects_cfg = root_cfg.get("projects") or ()
+
+        def _parse_owner_scope(raw_scope):
+            if raw_scope is None:
+                return None, None
+            sc, serr = webdoc_domains.validate_scope(raw_scope, projects_cfg, blocked_fn=blocked_path)
+            if not sc:
+                return None, serr
+            return sc, None
+
+        if action == "create":
+            raw_scope = body.get("ownerScope")
+            scope, serr = _parse_owner_scope(raw_scope)
+            if serr:
+                return self._json(400, {"error": serr})
+            if not self.principal.admin:
+                if scope is None or not self.principal.is_admin_for_scope(scope):
+                    self._audit("admin.group.create", resource=str(body.get("name") or ""), outcome="deny")
+                    return self._json(403, {"error": "Domain admins can only create groups scoped to their own domain."})
+            rec, err = gstore.create(
+                body.get("name"),
+                label=body.get("label"),
+                description=body.get("description") or "",
+                color=body.get("color"),
+                owner_scope=scope,
+            )
+            if err:
+                status = 409 if "already exists" in err else 400
+                return self._json(status, {"error": err})
+            self._audit("admin.group.create", resource=rec["name"], outcome="allow",
+                        detail={"ownerScope": webdoc_domains.scope_key(scope) if scope else "global",
+                                "color": rec.get("color")})
+            return self._json(201, {"ok": True, "group": rec})
+
+        raw_name = str(body.get("name") or "").strip()
+        existing = gstore.get(raw_name)
+        if not existing:
+            return self._json(404, {"error": "No such group."})
+        key = existing["name"]
+        owner_scope = existing.get("ownerScope")
+        can_manage = self.principal.admin or (owner_scope is not None and self.principal.is_admin_for_scope(owner_scope))
+        if not can_manage:
+            self._audit("admin.group." + action, resource=key, outcome="deny")
+            return self._json(403, {"error": "You cannot manage that group."})
+
+        if action == "update":
+            update_scope = "ownerScope" in body
+            new_scope = owner_scope
+            if update_scope:
+                new_scope, serr = _parse_owner_scope(body.get("ownerScope"))
+                if serr:
+                    return self._json(400, {"error": serr})
+                if existing.get("protected") and new_scope is not None:
+                    return self._json(400, {"error": "Protected configuration groups must remain global."})
+                if not self.principal.admin and (new_scope is None or not self.principal.is_admin_for_scope(new_scope)):
+                    return self._json(403, {"error": "Cannot move a group outside your administered domain."})
+            rec, err = gstore.update(
+                key,
+                label=body.get("label"),
+                description=body.get("description"),
+                color=body.get("color"),
+                update_label=("label" in body),
+                update_description=("description" in body),
+                update_color=("color" in body),
+                owner_scope=new_scope,
+                update_scope=update_scope,
+            )
+            if err:
+                return self._json(400, {"error": err})
+            self._audit("admin.group.update", resource=key, outcome="allow")
+            return self._json(200, {"ok": True, "group": rec})
+
+        if action == "delete":
+            if existing.get("protected"):
+                return self._json(400, {"error": "Group '%s' is protected by server configuration and cannot be deleted." % key})
+            indexes = getattr(self, "indexes", None) or ({"default": self.index} if self.index else {})
+            dom_store = getattr(self, "domains", None)
+            ref_docs = []
+            for pname, idx in indexes.items():
+                if not idx or idx.state != "ready":
+                    continue
+                for did in idx.docs_referencing_group(key):
+                    if not self.principal.admin and not self.principal.is_admin_for_doc(did, pname):
+                        return self._json(403, {"error": "Cannot delete a group referenced by documents outside your domain."})
+                    ref_docs.append(did)
+            ref_doms = []
+            if dom_store:
+                pmap = dom_store.policies_map()
+                for dkey in dom_store.domains_referencing_group(key):
+                    pol = pmap.get(dkey)
+                    if pol and not self.principal.admin and not self.principal.is_admin_for_scope(pol["scope"]):
+                        return self._json(403, {"error": "Cannot delete a group referenced by domains outside your scope."})
+                    ref_doms.append(dkey)
+            ok, err = gstore.delete(key)
+            if not ok:
+                return self._json(400, {"error": err})
+            affected = self.users.remove_group_from_all(key)
+            for uname in affected:
+                self.sessions.destroy_user(uname)
+            self._audit("admin.group.delete", resource=key, outcome="allow",
+                        detail={"removedUsers": len(affected), "refDocs": len(ref_docs), "refDomains": len(ref_doms)})
+            return self._json(200, {
+                "ok": True,
+                "deleted": key,
+                "removedFromUsers": affected,
+                "referencedDocs": ref_docs,
+                "referencedDomains": ref_doms,
+            })
+
+        if action == "members":
+            if not self.principal.admin and existing.get("protected"):
+                return self._json(403, {"error": "Protected configuration groups can only be assigned by global administrators."})
+            add_list = body.get("add")
+            rem_list = body.get("remove")
+            set_list = body.get("members") if "members" in body else None
+            if set_list is None and add_list is None and rem_list is None:
+                return self._json(400, {"error": "Provide 'members', 'add', or 'remove'."})
+            for lst_name, lst in (("add", add_list), ("remove", rem_list), ("members", set_list)):
+                if lst is not None and not isinstance(lst, list):
+                    return self._json(400, {"error": "%s must be a list of usernames" % lst_name})
+            # Guard last administrator if modifying an adminGroup.
+            if key in cfg.admin_groups:
+                target_set = None
+                if set_list is not None:
+                    target_set = {webdoc_auth.normalize_username(u) for u in set_list if u}
+                elif rem_list:
+                    cur_members = {
+                        webdoc_auth.normalize_username(u["username"])
+                        for u in self.users.list_users()
+                        if key in (u.get("groups") or ())
+                    }
+                    rem_norm = {webdoc_auth.normalize_username(u) for u in rem_list if u}
+                    target_set = cur_members - rem_norm
+                if target_set is not None:
+                    remaining_admins = 0
+                    admin_grp_set = frozenset(cfg.admin_groups)
+                    for u in self.users.list_users():
+                        if u.get("disabled"):
+                            continue
+                        u_lc = webdoc_auth.normalize_username(u["username"])
+                        u_groups = set(u.get("groups") or ())
+                        if u_lc in target_set:
+                            u_groups.add(key)
+                        else:
+                            u_groups.discard(key)
+                        if u.get("admin") or (admin_grp_set & u_groups):
+                            remaining_admins += 1
+                    if remaining_admins < 1:
+                        return self._json(400, {"error": "That would remove the last administrator."})
+            affected, err = self.users.update_group_members(
+                key, add=add_list, remove=rem_list, set_members=set_list
+            )
+            if err:
+                return self._json(400, {"error": err})
+            for uname in affected:
+                # Non-global admins should not revoke global admin sessions via domain-group edits.
+                if not self.principal.admin:
+                    rec_u = self.users.get(uname)
+                    if rec_u and (rec_u.get("admin") or cfg.is_admin_groups(rec_u.get("groups") or ())):
+                        continue
+                self.sessions.destroy_user(uname)
+            self._audit("admin.group.members", resource=key, outcome="allow", detail={"changed": len(affected)})
+            return self._json(200, {"ok": True, "changedUsers": affected})
+
+        return self._json(404, {"error": "unknown group action"})
+
+    # -- Domain Permissions & Domain Admin Delegation ------------------------
+    def _admin_domains_post(self, action):
+        if not self._require_any_admin():
+            return self._json(403, {"error": "administrators only"})
+        dom_store = getattr(self, "domains", None)
+        if dom_store is None:
+            return self._json(503, {"error": "domain management is unavailable"})
+        body = self._read_json(MAX_AUTH_BODY)
+        if body is None or not isinstance(body, dict):
+            return self._json(400, {"error": "invalid request"})
+        projects_cfg = type(self).config.get("projects") or ()
+        scope, serr = webdoc_domains.validate_scope(body.get("scope"), projects_cfg, blocked_fn=blocked_path)
+        if not scope:
+            return self._json(400, {"error": serr})
+        skey = webdoc_domains.scope_key(scope)
+
+        if action == "access":
+            if not self.principal.admin and not self.principal.is_admin_for_scope(scope):
+                self._audit("admin.domain.access", resource=skey, outcome="deny")
+                return self._json(403, {"error": "outside your administered domain"})
+            access_obj, err = self._clean_access_payload(body.get("access"))
+            if err:
+                return self._json(400, {"error": err})
+            if not self.principal.admin:
+                pmap = dom_store.policies_map()
+                enc = webdoc_domains.enclosing_boundary_for_scope(pmap, scope, self.principal.domain_scopes)
+                werr = webdoc_domains.check_not_widening(access_obj, enc, self._user_groups_for_boundary)
+                if werr:
+                    self._audit("admin.domain.access", resource=skey, outcome="deny")
+                    return self._json(403, {"error": werr})
+            pol = dom_store.set_access(scope, access_obj, updated_by=self.principal.username)
+            indexes = getattr(self, "indexes", None) or {}
+            idx = indexes.get(scope["project"]) or self.index
+            if idx is not None:
+                idx.recompute_access()
+            self._audit("admin.domain.access", resource=skey, outcome="allow", detail={"access": access_obj})
+            return self._json(200, {"ok": True, "key": skey, "policy": pol})
+
+        if action == "admins":
+            if not self.principal.admin:
+                self._audit("admin.domain.admins", resource=skey, outcome="deny")
+                return self._json(403, {"error": "global administrators only"})
+            raw_admins = body.get("admins")
+            if not isinstance(raw_admins, list):
+                return self._json(400, {"error": "admins must be a list of usernames"})
+            clean_admins = []
+            for raw_u in raw_admins:
+                if not isinstance(raw_u, str):
+                    return self._json(400, {"error": "admins entries must be strings"})
+                u_lc = webdoc_auth.normalize_username(raw_u)
+                if not u_lc:
+                    continue
+                rec = self.users.get(u_lc)
+                if not rec:
+                    return self._json(400, {"error": "Unknown user '%s'." % raw_u})
+                if u_lc not in clean_admins:
+                    clean_admins.append(u_lc)
+            old_admins, new_admins = dom_store.set_admins(scope, clean_admins, updated_by=self.principal.username)
+            for removed in (set(old_admins) - set(new_admins)):
+                self.sessions.destroy_user(removed)
+            self._audit("admin.domain.admins", resource=skey, outcome="allow", detail={"admins": new_admins})
+            return self._json(200, {"ok": True, "key": skey, "admins": new_admins})
+
+        return self._json(404, {"error": "unknown domain action"})
+
     # -- Scoped API / MCP Token Management -----------------------------------
     def _tokens_post(self):
         cfg = self.config["auth"]
@@ -1121,7 +1456,9 @@ class MutationHandler:
         rec = self.users.get(target_user)
         if not rec or rec.get("disabled"):
             return self._json(404, {"error": "No such active account."})
-        target_principal = webdoc_auth.make_principal(cfg, rec)
+        dom_store = getattr(self, "domains", None)
+        dom_scopes = dom_store.admin_scopes_for(rec["username"]) if dom_store else ()
+        target_principal = webdoc_auth.make_principal(cfg, rec, domain_scopes=dom_scopes)
         scopes = body.get("scopes") or ["docs:read"]
         if not isinstance(scopes, list):
             return self._json(400, {"error": "scopes must be a list"})
@@ -1131,7 +1468,7 @@ class MutationHandler:
         # Enforce least privilege: never mint a scope the owner cannot exercise.
         if (requested & webdoc_tokens.ADMIN_ONLY_SCOPES) and not target_principal.admin:
             return self._json(403, {"error": "docs:restore scope requires an administrator account"})
-        if ("acl:write" in requested) and not webdoc_access.can_edit_acl(cfg, target_principal):
+        if ("acl:write" in requested) and not (webdoc_access.can_edit_acl(cfg, target_principal) or bool(target_principal.domain_scopes)):
             return self._json(403, {"error": "acl:write scope requires access-management rights"})
         if ("runs:execute" in requested) and not self.principal.admin:
             return self._json(403, {"error": "only administrators may mint runs:execute tokens"})

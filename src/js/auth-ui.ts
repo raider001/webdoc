@@ -34,8 +34,10 @@
 // ---------------------------------------------------------------------------
 import { elem } from './dom.js';
 import { el, app } from './app-shell.js';
-import { auth, signOut, signInRequired, onAuthChange, invalidateAccess } from './auth.js';
+import { auth, loadAuth, signOut, signInRequired, onAuthChange, invalidateAccess } from './auth.js';
 import { loadIslands } from './islands.js';
+import { invalidateGraphModel } from './graph-model.js';
+import { requestMapRebuild } from './overlays.js';
 import type { RestrictedDetail } from './catalog.js';
 
 /**
@@ -165,7 +167,8 @@ export function setupAccountButton(): void {
   if (!btn) return;
   const render = () => {
     btn.hidden = !auth.enabled;
-    if (adminBtn) adminBtn.hidden = !(auth.enabled && auth.user && auth.user.admin);
+    const canAdmin = !!(auth.enabled && auth.user && (auth.user.admin || auth.user.domainAdmin));
+    if (adminBtn) adminBtn.hidden = !canAdmin;
     if (!auth.enabled) return;
     if (auth.user) {
       btn.title = auth.user.displayName + ' (' + auth.user.username + ')';
@@ -184,7 +187,7 @@ export function setupAccountButton(): void {
     : showSignInWall().then(() => location.reload())));
   if (adminBtn) {
     adminBtn.addEventListener('click', () => {
-      if (auth.user && auth.user.admin) openAdminPanel('docs');
+      if (auth.user && (auth.user.admin || auth.user.domainAdmin)) openAdminPanel('docs');
     });
   }
   onAuthChange(render);
@@ -195,14 +198,21 @@ export function setupAccountButton(): void {
 }
 
 // ---- the account panel & admin console ------------------------------------
-export function openAdminPanel(initialTab: 'docs' | 'accounts' | 'trash' = 'docs'): void {
-  if (!auth.user || !auth.user.admin) return;
+export type AdminPanelTab = 'domains' | 'docs' | 'groups' | 'accounts' | 'trash';
+
+export function openAdminPanel(initialTab: AdminPanelTab = 'docs'): void {
+  if (!auth.user || (!auth.user.admin && !auth.user.domainAdmin)) return;
   loadIslands().then(mod => mod.openAdminPanel({
     initialTab,
     onNavigate: (id: string) => { if (app.navigate) app.navigate(id); },
     onDocsChanged: () => {
       invalidateAccess();
+      invalidateGraphModel();
       if (app.invalidateTree) app.invalidateTree();
+      void requestMapRebuild();
+    },
+    onAuthChanged: () => {
+      void loadAuth();
     },
   }));
 }
@@ -214,7 +224,7 @@ export function openAccountPanel(): void {
     // already rendered was fetched as somebody, and the anonymous reader must
     // not inherit it.
     onSignOut: () => signOut().then(() => location.reload()),
-    onOpenAdmin: (tab) => openAdminPanel(tab || 'accounts'),
+    onOpenAdmin: (tab) => openAdminPanel(tab || (auth.user && auth.user.admin ? 'accounts' : 'domains')),
   }));
 }
 

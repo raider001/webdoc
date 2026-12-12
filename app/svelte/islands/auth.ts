@@ -114,7 +114,7 @@ export function mountAccountButton(target: Element): void {
  */
 export function openAccountPanel(opts: {
   onSignOut: () => void;
-  onOpenAdmin?: (tab?: 'docs' | 'accounts' | 'trash') => void;
+  onOpenAdmin?: (tab?: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash') => void;
 }): void {
   overlay(AccountPanel, close => ({
     onClose: close,
@@ -129,14 +129,15 @@ export function openAccountPanel(opts: {
 }
 
 /**
- * The administrator's console (Documents & Permissions, Accounts, Trash).
+ * The administrator's console (Projects & Domains, Documents & Permissions, Groups, Accounts, Trash).
  * The create-user dialog it opens is a SEPARATE body-level overlay, so the two
  * scrims remain siblings.
  */
 export function openAdminPanel(opts?: {
-  initialTab?: 'docs' | 'accounts' | 'trash';
+  initialTab?: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash';
   onNavigate?: (id: string) => void;
   onDocsChanged?: () => void;
+  onAuthChanged?: () => void;
 }): void {
   overlay(AdminPanel, close => ({
     onClose: close,
@@ -147,6 +148,9 @@ export function openAdminPanel(opts?: {
     },
     onDocsChanged: () => {
       if (opts && opts.onDocsChanged) opts.onDocsChanged();
+    },
+    onAuthChanged: () => {
+      if (opts && opts.onAuthChanged) opts.onAuthChanged();
     },
     onAddAccount: (onCreated: () => void) => {
       overlay(CreateUserDialog, closeCreate => ({ onClose: closeCreate, onCreated: onCreated }));

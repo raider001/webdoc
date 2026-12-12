@@ -31,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import webdoc_access
 import webdoc_audit
 import webdoc_auth
+import webdoc_domains
 import webdoc_mail
 import webdoc_qr
 import webdoc_tokens
@@ -256,15 +257,16 @@ def load_config(path):
         propagate_via = ["next"]
     # The account file must never be reachable through a source mount, however the
     # operator has arranged their folders.
-    if _within(auth.auth_dir, APP_DIR) or _within(APP_DIR, auth.auth_dir):
-        raise SystemExit(
-            "config error: the auth folder %s overlaps the served app folder %s; "
-            "move usersFile somewhere neither is served" % (auth.auth_dir, APP_DIR))
-    for src in sources:
-        if _within(auth.auth_dir, src["path"]) or _within(src["path"], auth.auth_dir):
+    for sensitive_dir in {auth.auth_dir, os.path.dirname(auth.groups_file), os.path.dirname(auth.domains_file)}:
+        if _within(sensitive_dir, APP_DIR) or _within(APP_DIR, sensitive_dir):
             raise SystemExit(
-                "config error: the auth folder %s overlaps the source '%s' (%s); "
-                "move usersFile outside every served source" % (auth.auth_dir, src["name"], src["path"]))
+                "config error: the auth folder %s overlaps the served app folder %s; "
+                "move auth files somewhere neither is served" % (sensitive_dir, APP_DIR))
+        for src in sources:
+            if _within(sensitive_dir, src["path"]) or _within(src["path"], sensitive_dir):
+                raise SystemExit(
+                    "config error: the auth folder %s overlaps the source '%s' (%s); "
+                    "move auth files outside every served source" % (sensitive_dir, src["name"], src["path"]))
     raw_mcp = cfg.get("mcp") if isinstance(cfg.get("mcp"), dict) else {}
     mcp_cfg = {
         "enabled": bool(raw_mcp.get("enabled", False)),
@@ -517,6 +519,8 @@ class DocHandler(BaseHTTPRequestHandler):
     index = None   # webdoc_index.Index, attached before serving (None if disabled)
     runs = None
     users = None      # webdoc_auth.UserStore  (None when auth is disabled)
+    groups = None     # webdoc_auth.GroupStore (None when auth is disabled)
+    domains = None    # webdoc_domains.DomainStore (None when auth is disabled)
     sessions = None   # webdoc_auth.SessionStore
     # Document writes are serialised. The window between "may they write this?"
     # and the write itself is small but real, and an interleaved pair of PUTs can
@@ -567,6 +571,8 @@ class DocHandler(BaseHTTPRequestHandler):
         cfg = self.config["auth"]
         self.principal = webdoc_auth.anonymous_principal(cfg)
         self.session = None
+        proj = getattr(self, "project", None)
+        proj_name = proj.get("name") if isinstance(proj, dict) else None
         if cfg.enabled and self.sessions is not None:
             cookies = webdoc_auth.parse_cookies(self.headers.get_all("Cookie"))
             path_now = urllib.parse.urlparse(self.path).path
@@ -577,13 +583,15 @@ class DocHandler(BaseHTTPRequestHandler):
             if sess:
                 rec = self.users.get(sess["username"]) if self.users else None
                 if rec and not rec.get("disabled"):
-                    self.principal = webdoc_auth.make_principal(cfg, rec)
+                    dom_store = getattr(self, "domains", None)
+                    dom_scopes = dom_store.admin_scopes_for(rec["username"]) if dom_store else ()
+                    self.principal = webdoc_auth.make_principal(cfg, rec, domain_scopes=dom_scopes)
                     self.session = sess
                 else:
                     self.sessions.destroy_user(sess["username"])
         ready = bool(self.index) and self.index.state == "ready"
         acl = self.index.access_map() if (cfg.enabled and ready) else {}
-        self.gate = webdoc_access.Gate(cfg, self.principal, acl, ready=ready or not cfg.enabled)
+        self.gate = webdoc_access.Gate(cfg, self.principal, acl, ready=ready or not cfg.enabled, project=proj_name)
 
     def _select_project(self):
         cfg = type(self).config
@@ -913,10 +921,11 @@ class DocHandler(BaseHTTPRequestHandler):
         if first == "graph":
             # ETag keyed on index epoch/generation + caller ACL view prevents repeated
             # full-corpus serialization & gzip on unchanged graphs.
-            p_key = "%s:%s:%s:%s" % (
+            p_key = "%s:%s:%s:%s:%s" % (
                 idx.epoch, idx.generation,
                 "admin" if self.principal.admin else (self.principal.username or "anon"),
                 ",".join(sorted(self.principal.groups)),
+                ",".join(self.principal.scope_keys()),
             )
             etag = '"' + hashlib.sha256(p_key.encode("utf-8")).hexdigest()[:24] + '"'
             if self.headers.get("If-None-Match") == etag:
@@ -927,6 +936,37 @@ class DocHandler(BaseHTTPRequestHandler):
         if first == "access":    # effective + declared ACL for one document
             return self._access_info((qs.get("id") or [""])[0])
         return self._json(404, {"error": "unknown index endpoint"})
+
+    def _project_name(self):
+        proj = getattr(self, "project", None)
+        return proj.get("name") if isinstance(proj, dict) else None
+
+    def _visible_group_names(self):
+        """Groups safe to advertise to the current caller (never leaking hidden-only domain groups)."""
+        cfg = self.config["auth"]
+        groups_map = cfg.groups
+        if not self._readable_site():
+            return set()
+        principal = getattr(self, "principal", None)
+        if principal is None:
+            return set() if cfg.enabled else set(groups_map.keys())
+        if getattr(principal, "admin", False):
+            return set(groups_map.keys())
+        is_scope_adm = getattr(principal, "is_admin_for_scope", None)
+        vis = {
+            k for k, g in groups_map.items()
+            if g.get("ownerScope") is None or (callable(is_scope_adm) and is_scope_adm(g["ownerScope"]))
+        }
+        vis.update(getattr(principal, "groups", ()) or ())
+        gate = getattr(self, "gate", None)
+        if self.index and gate and gate.ready:
+            vis.update(self.index.access_groups(gate))
+            for did, eff in gate.acl.items():
+                if not gate.is_hidden(did):
+                    for g in (eff.get("read") or ()):
+                        if g not in webdoc_access.UNPARSABLE:
+                            vis.add(g)
+        return vis
 
     def _readable_site(self):
         """Whether this caller may see ANY document data at all: signed in, or the
@@ -946,6 +986,7 @@ class DocHandler(BaseHTTPRequestHandler):
         if not canon or self.gate.is_hidden(canon):
             return self._not_found()
         doc_id = canon
+        proj_name = self._project_name()
         eff = self.gate.eff(doc_id)
         # How many sections of THIS document are withheld from this reader. A
         # document with any is read-only for them (saving it would overwrite the
@@ -964,11 +1005,12 @@ class DocHandler(BaseHTTPRequestHandler):
                 "hidden": bool(eff.get("hidden")),
                 "explicit": bool(eff.get("explicit")),
                 "inheritedFrom": list(eff.get("inheritedFrom") or ()),
+                "domainFrom": list(eff.get("domainFrom") or ()),
             },
             "canRead": self.gate.can_read(doc_id),
             "canWrite": not self.config.get("readOnly") and self.gate.can_write(doc_id) and not (self._source(doc_id.split('/', 1)[0]) or {}).get('readOnly'),
-            "canEditAccess": not self.config.get("readOnly") and webdoc_access.can_edit_acl(cfg, self.principal),
-            "knownGroups": sorted(set(cfg.known_groups()) | set(self.index.access_groups(self.gate) if self.index else [])),
+            "canEditAccess": not self.config.get("readOnly") and webdoc_access.can_edit_acl(cfg, self.principal, doc_id=doc_id, project=proj_name),
+            "knownGroups": sorted(self._visible_group_names() | set(self.index.access_groups(self.gate) if self.index else [])),
         })
 
     def _redacted_count(self, doc_id):
@@ -988,7 +1030,7 @@ class DocHandler(BaseHTTPRequestHandler):
                 text = fh.read()
         except OSError:
             return 0
-        return webdoc_access.redact_sections(cfg, self.principal, text)[1]
+        return webdoc_access.redact_sections(cfg, self.principal, text, doc_id=doc_id, project=self._project_name())[1]
 
     # ---- authentication API ------------------------------------------------
     def _auth_route_get(self, rest):
@@ -999,7 +1041,13 @@ class DocHandler(BaseHTTPRequestHandler):
         if first == "users":
             if not (cfg.enabled and self.principal.admin):
                 return self._json(403, {"error": "administrators only"})
-            return self._json(200, {"users": self.users.list_users(),
+            dom_store = getattr(self, "domains", None)
+            admin_dom_map = dom_store.all_user_admin_domains() if dom_store else {}
+            users_out = []
+            for u in self.users.list_users():
+                u["adminDomains"] = admin_dom_map.get(webdoc_auth.normalize_username(u["username"]), [])
+                users_out.append(u)
+            return self._json(200, {"users": users_out,
                                     "groups": [cfg.groups[k] for k in sorted(cfg.groups)]})
         if first == "tokens":
             if not cfg.enabled or self.tokens is None:
@@ -1029,12 +1077,14 @@ class DocHandler(BaseHTTPRequestHandler):
                 cname, csrf, http_only=False, secure=cfg.cookie_secure,
                 max_age=cfg.session_max_hours * 3600))
         include_groups = self._readable_site()
+        vis_groups = self._visible_group_names() if include_groups else None
         return self._json(200, {
-            "auth": cfg.to_json(include_groups=include_groups),
+            "auth": cfg.to_json(include_groups=include_groups, visible_groups=vis_groups),
             "user": self.principal.to_json() if self.principal.authenticated else None,
             "csrf": csrf,
             "canWrite": not self.config.get("readOnly") and webdoc_access.can_write(cfg, self.principal, webdoc_access.UNRESTRICTED),
             "canEditAccess": not self.config.get("readOnly") and webdoc_access.can_edit_acl(cfg, self.principal),
+            "canManageAdmin": not self.config.get("readOnly") and bool(self.principal.admin or self.principal.domain_scopes),
             "needsBootstrap": False,  # administrator creation is an offline CLI step
             "mcpEnabled": bool((self.config.get("mcp") or {}).get("enabled")) and self.principal.authenticated,
         })
@@ -1087,7 +1137,9 @@ class DocHandler(BaseHTTPRequestHandler):
                 "ok": True, "totpRequired": True, "challengeToken": ch,
                 "message": "Enter the 6-digit code from your authenticator app (or a recovery code).",
             })
-        if cfg.totp_required_for(rec):
+        dom_store = getattr(self, "domains", None)
+        is_dom_admin = bool(dom_store.admin_scopes_for(rec["username"])) if dom_store else False
+        if cfg.totp_required_for(rec, is_domain_admin=is_dom_admin):
             secret_b32 = webdoc_auth.totp_generate_secret()
             uri = webdoc_auth.totp_uri(secret_b32, rec.get("email") or rec["username"], cfg.totp_issuer)
             ch = self.challenges.create(rec["username"], kind="enroll", pending_secret=secret_b32)
@@ -1318,7 +1370,9 @@ class DocHandler(BaseHTTPRequestHandler):
         rec = self.users.get(self.principal.username)
         if not rec:
             return self._json(404, {"error": "No such account."})
-        if cfg.totp_required_for(rec):
+        dom_store = getattr(self, "domains", None)
+        is_dom_admin = bool(dom_store.admin_scopes_for(rec["username"])) if dom_store else False
+        if cfg.totp_required_for(rec, is_domain_admin=is_dom_admin):
             return self._json(403, {"error": "Two-factor authentication is mandatory for your account."})
         body = self._read_json(MAX_AUTH_BODY)
         if body is None:
@@ -1347,7 +1401,9 @@ class DocHandler(BaseHTTPRequestHandler):
         self._set_cookie(webdoc_auth.cookie_header(
             cname, csrf, http_only=False, secure=cfg.cookie_secure,
             max_age=cfg.session_max_hours * 3600))
-        principal = webdoc_auth.make_principal(cfg, rec)
+        dom_store = getattr(self, "domains", None)
+        dom_scopes = dom_store.admin_scopes_for(rec["username"]) if dom_store else ()
+        principal = webdoc_auth.make_principal(cfg, rec, domain_scopes=dom_scopes)
         payload = {"ok": True, "user": principal.to_json(), "csrf": csrf}
         if extra_body:
             payload.update(extra_body)
@@ -1471,6 +1527,8 @@ class DocHandler(BaseHTTPRequestHandler):
             if was_admin and self.users.admin_count(cfg.admin_groups) <= 1:
                 return self._json(400, {"error": "That is the last administrator."})
             self.users.delete(target)
+            if getattr(self, "domains", None) is not None:
+                self.domains.remove_user_from_all_admins(target)
             self.sessions.destroy_user(target)
             if self.tokens is not None:
                 self.tokens.revoke_user(target)
@@ -1700,6 +1758,8 @@ class DocHandler(BaseHTTPRequestHandler):
                 "auth": cfg["auth"].to_json(include_groups=False),
                 "sources": [],
             })
+        include_groups = self._readable_site()
+        vis_groups = self._visible_group_names() if include_groups else None
         self._json(200, {
             "readOnly": bool(cfg.get("readOnly", False)),
             "siteTitle": cfg["siteTitle"],
@@ -1711,7 +1771,7 @@ class DocHandler(BaseHTTPRequestHandler):
                           "sources": [s["name"] for s in p["sources"]]} for p in cfg.get("projects", [])],
             "theme": cfg["theme"],
             "plugins": cfg.get("plugins", []),
-            "auth": cfg["auth"].to_json(include_groups=True),
+            "auth": cfg["auth"].to_json(include_groups=include_groups, visible_groups=vis_groups),
             "sources": [
                 {"name": s["name"], "url": "/docs/" + s["name"] + "/",
                  "component": s["component"], "testResults": self._res_url(s)}
@@ -1811,22 +1871,281 @@ class DocHandler(BaseHTTPRequestHandler):
         except KeyError: return self._not_found()
         except (ValueError, OSError) as exc: return self._json(400, {"error": "request failed"})
 
+    def _require_any_admin(self):
+        cfg = self.config["auth"]
+        return bool(cfg.enabled and (self.principal.admin or self.principal.domain_scopes))
+
+    def _admin_directory_users(self):
+        """Full public_user list (with adminDomains) for global admins; minimal directory for domain admins."""
+        dom_store = getattr(self, "domains", None)
+        if self.principal.admin:
+            admin_dom_map = dom_store.all_user_admin_domains() if dom_store else {}
+            out = []
+            for u in self.users.list_users():
+                u["adminDomains"] = admin_dom_map.get(webdoc_auth.normalize_username(u["username"]), [])
+                out.append(u)
+            return out
+        return [
+            {"username": u["username"], "displayName": u["displayName"], "disabled": u["disabled"]}
+            for u in self.users.list_users()
+        ]
+
+    @staticmethod
+    def _serialize_eff(eff):
+        if not eff:
+            return None
+        return {
+            "read": list(eff.get("read") or []) if eff.get("read") is not None else None,
+            "write": list(eff.get("write") or []) if eff.get("write") is not None else None,
+            "readUsers": list(eff.get("readUsers") or []) if eff.get("readUsers") is not None else None,
+            "writeUsers": list(eff.get("writeUsers") or []) if eff.get("writeUsers") is not None else None,
+            "hidden": bool(eff.get("hidden")),
+            "explicit": bool(eff.get("explicit")),
+            "domainFrom": list(eff.get("domainFrom") or ()),
+        }
+
+    def _admin_projects_summary(self):
+        root_cfg = type(self).config
+        all_projects = root_cfg.get("projects") or ()
+        out = []
+        for p in all_projects:
+            proj_scope = {"type": "project", "project": p["name"]}
+            if self.principal.admin or any(
+                webdoc_domains.scopes_overlap(s, proj_scope) for s in self.principal.domain_scopes
+            ):
+                out.append({
+                    "name": p["name"],
+                    "title": p.get("title") or p["name"],
+                    "description": p.get("description") or "",
+                    "sources": [s["name"] for s in p.get("sources") or ()],
+                })
+        return out
+
     def _admin_docs_get(self):
         cfg = self.config["auth"]
-        if not (cfg.enabled and self.principal.admin):
+        if not self._require_any_admin():
             return self._json(403, {"error": "administrators only"})
         if not self.index or self.index.state != "ready":
             return self._json(503, {"error": "index building"})
+        proj_name = self._project_name()
+        is_global = bool(self.principal.admin)
+        vis_groups = self._visible_group_names()
+        sources_out = []
+        for s in self.config["sources"]:
+            src_scope = {"type": "source", "project": proj_name, "source": s["name"]}
+            can_root = is_global or self.principal.is_admin_for_scope(src_scope)
+            prefixes = []
+            if not can_root:
+                prefixes = sorted({
+                    sc["path"] for sc in self.principal.domain_scopes
+                    if sc["type"] == "folder" and sc["source"] == s["name"]
+                    and (proj_name is None or sc["project"] == proj_name)
+                })
+            if not can_root and not prefixes:
+                continue
+            sources_out.append({
+                "name": s["name"],
+                "component": s.get("component") or "",
+                "readOnly": bool(s.get("readOnly") or self.config.get("readOnly")),
+                "canCreateAtRoot": can_root,
+                "scopedPrefixes": prefixes,
+            })
+        docs = (
+            self.index.admin_list_docs()
+            if is_global else
+            self.index.admin_list_docs(filter_fn=lambda did: self.principal.is_admin_for_doc(did, proj_name))
+        )
+        dom_store = getattr(self, "domains", None)
+        pmap = dom_store.policies_map() if dom_store else {}
+        domains_out = []
+        for pol in sorted(pmap.values(), key=lambda r: r["key"]):
+            sc = pol["scope"]
+            if sc.get("project") != proj_name:
+                continue
+            if is_global or self.principal.is_admin_for_scope(sc) or any(
+                webdoc_domains.scope_contains(sc, own) for own in self.principal.domain_scopes
+            ):
+                eff = webdoc_domains.cascade_domain_access(pmap, webdoc_domains.ancestor_keys_for_scope(sc))
+                domains_out.append({
+                    "key": pol["key"],
+                    "scope": sc,
+                    "declared": pol.get("access"),
+                    "effective": self._serialize_eff(eff),
+                })
         return self._json(200, {
-            "sources": [
-                {"name": s["name"], "component": s.get("component") or "",
-                 "readOnly": bool(s.get("readOnly") or self.config.get("readOnly"))}
-                for s in self.config["sources"]
-            ],
-            "groups": [cfg.groups[k] for k in sorted(cfg.groups)],
-            "users": self.users.list_users(),
-            "docs": self.index.admin_list_docs(),
+            "project": proj_name,
+            "projects": self._admin_projects_summary(),
+            "sources": sources_out,
+            "groups": [cfg.groups[k] for k in sorted(cfg.groups) if k in vis_groups],
+            "users": self._admin_directory_users(),
+            "docs": docs,
+            "domains": domains_out,
             "readOnly": bool(self.config.get("readOnly")),
+            "isGlobalAdmin": is_global,
+            "adminDomains": [dict(s) for s in self.principal.domain_scopes],
+        })
+
+    def _admin_groups_get(self):
+        cfg = self.config["auth"]
+        if not self._require_any_admin():
+            return self._json(403, {"error": "administrators only"})
+        is_global = bool(self.principal.admin)
+        groups_map = cfg.groups
+        all_users = self.users.list_users()
+        members_by_group = {}
+        for u in all_users:
+            for g in (u.get("groups") or ()):
+                members_by_group.setdefault(g, []).append(u["username"])
+        indexes = getattr(self, "indexes", None) or ({"default": self.index} if self.index else {})
+        dom_store = getattr(self, "domains", None)
+        pmap = dom_store.policies_map() if dom_store else {}
+        visible_names = self._visible_group_names()
+
+        out_groups = []
+        for k in sorted(groups_map):
+            if k not in visible_names:
+                continue
+            g = groups_map[k]
+            owner_scope = g.get("ownerScope")
+            editable = is_global or (owner_scope is not None and self.principal.is_admin_for_scope(owner_scope))
+
+            doc_count = 0
+            has_ext_doc_ref = False
+            for pname, idx in indexes.items():
+                if not idx or idx.state != "ready":
+                    continue
+                for did in idx.docs_referencing_group(k):
+                    if is_global or self.principal.is_admin_for_doc(did, pname):
+                        doc_count += 1
+                    else:
+                        has_ext_doc_ref = True
+
+            dom_count = 0
+            has_ext_dom_ref = False
+            if dom_store:
+                for dkey in dom_store.domains_referencing_group(k):
+                    pol = pmap.get(dkey)
+                    if pol and (is_global or self.principal.is_admin_for_scope(pol["scope"])):
+                        dom_count += 1
+                    else:
+                        has_ext_dom_ref = True
+
+            out_groups.append({
+                "name": g["name"],
+                "label": g["label"],
+                "description": g["description"],
+                "color": g["color"],
+                "ownerScope": owner_scope,
+                "isSeed": bool(g.get("isSeed")),
+                "protected": bool(g.get("protected")),
+                "editable": bool(editable and not self.config.get("readOnly")),
+                "deletable": bool(
+                    editable and not g.get("protected")
+                    and not has_ext_doc_ref and not has_ext_dom_ref
+                    and not self.config.get("readOnly")
+                ),
+                "members": sorted(members_by_group.get(k, [])) if editable else [],
+                "memberCount": len(members_by_group.get(k, [])),
+                "docCount": doc_count,
+                "domainCount": dom_count,
+            })
+
+        return self._json(200, {
+            "groups": out_groups,
+            "protectedGroups": sorted(cfg.protected_groups()),
+            "users": self._admin_directory_users(),
+            "projects": self._admin_projects_summary(),
+            "isGlobalAdmin": is_global,
+            "adminDomains": [dict(s) for s in self.principal.domain_scopes],
+            "readOnly": bool(self.config.get("readOnly")),
+        })
+
+    def _admin_domains_get(self):
+        cfg = self.config["auth"]
+        if not self._require_any_admin():
+            return self._json(403, {"error": "administrators only"})
+        is_global = bool(self.principal.admin)
+        ro_global = bool(self.config.get("readOnly"))
+        dom_store = getattr(self, "domains", None)
+        pmap = dom_store.policies_map() if dom_store else {}
+        root_cfg = type(self).config
+        all_projects = root_cfg.get("projects") or ()
+        caller_scopes = () if is_global else self.principal.domain_scopes
+
+        def build_node(scope, *, extra=None):
+            key = webdoc_domains.scope_key(scope)
+            pol = pmap.get(key)
+            can_manage = is_global or self.principal.is_admin_for_scope(scope)
+            eff = webdoc_domains.cascade_domain_access(pmap, webdoc_domains.ancestor_keys_for_scope(scope))
+            enc = None if is_global else webdoc_domains.enclosing_boundary_for_scope(pmap, scope, caller_scopes)
+            node = {
+                "key": key,
+                "scope": scope,
+                "declared": pol.get("access") if pol else None,
+                "effective": self._serialize_eff(eff),
+                "enclosing": self._serialize_eff(enc),
+                "admins": list(pol["admins"]) if (pol and can_manage) else [],
+                "canEditAccess": bool(not ro_global and can_manage),
+                "canEditAdmins": bool(not ro_global and is_global),
+            }
+            if extra:
+                node.update(extra)
+            return node
+
+        projects_out = []
+        for p in all_projects:
+            proj_scope = {"type": "project", "project": p["name"]}
+            proj_overlaps = is_global or any(
+                webdoc_domains.scopes_overlap(s, proj_scope) for s in self.principal.domain_scopes
+            )
+            if not proj_overlaps:
+                continue
+            sources_out = []
+            for s in p.get("sources") or ():
+                src_scope = {"type": "source", "project": p["name"], "source": s["name"]}
+                src_overlaps = is_global or any(
+                    webdoc_domains.scopes_overlap(sc, src_scope) for sc in self.principal.domain_scopes
+                )
+                if not src_overlaps:
+                    continue
+                can_src = is_global or self.principal.is_admin_for_scope(src_scope)
+                prefixes = sorted({
+                    sc["path"] for sc in self.principal.domain_scopes
+                    if sc["type"] == "folder" and sc["source"] == s["name"] and sc["project"] == p["name"]
+                }) if not can_src else []
+                sources_out.append(build_node(src_scope, extra={
+                    "name": s["name"],
+                    "component": s.get("component") or "",
+                    "readOnly": bool(s.get("readOnly") or ro_global),
+                    "canCreateFolder": bool(not ro_global and (can_src or prefixes)),
+                    "scopedPrefixes": prefixes,
+                }))
+            projects_out.append(build_node(proj_scope, extra={
+                "name": p["name"],
+                "title": p.get("title") or p["name"],
+                "description": p.get("description") or "",
+                "sources": sources_out,
+            }))
+
+        folder_policies = []
+        for pol in sorted(pmap.values(), key=lambda r: r["key"]):
+            sc = pol["scope"]
+            if sc["type"] != "folder":
+                continue
+            if is_global or self.principal.is_admin_for_scope(sc) or any(
+                webdoc_domains.scope_contains(sc, own) for own in self.principal.domain_scopes
+            ):
+                folder_policies.append(build_node(sc))
+
+        vis_groups = self._visible_group_names()
+        return self._json(200, {
+            "projects": projects_out,
+            "folderPolicies": folder_policies,
+            "groups": [cfg.groups[k] for k in sorted(cfg.groups) if k in vis_groups],
+            "users": self._admin_directory_users(),
+            "isGlobalAdmin": is_global,
+            "adminDomains": [dict(s) for s in self.principal.domain_scopes],
+            "readOnly": ro_global,
         })
 
     def _post(self):
@@ -1843,6 +2162,18 @@ class DocHandler(BaseHTTPRequestHandler):
                 return
             if hasattr(self, "_admin_docs_post"):
                 return self._admin_docs_post(path[len("/api/admin/docs/"):].strip("/"))
+            return self._json(403, {"error": "server is read-only"})
+        if path.startswith("/api/admin/groups/"):
+            if not self._guard_mutation():
+                return
+            if hasattr(self, "_admin_groups_post"):
+                return self._admin_groups_post(path[len("/api/admin/groups/"):].strip("/"))
+            return self._json(403, {"error": "server is read-only"})
+        if path.startswith("/api/admin/domains/"):
+            if not self._guard_mutation():
+                return
+            if hasattr(self, "_admin_domains_post"):
+                return self._admin_domains_post(path[len("/api/admin/domains/"):].strip("/"))
             return self._json(403, {"error": "server is read-only"})
         if path.startswith("/api/trash/") and path.endswith("/restore"):
             src_name = path[len("/api/trash/"):-len("/restore")].strip("/")
@@ -1918,6 +2249,10 @@ class DocHandler(BaseHTTPRequestHandler):
             return self._site_json()
         if path == "/api/admin/docs":
             return self._admin_docs_get()
+        if path == "/api/admin/groups":
+            return self._admin_groups_get()
+        if path == "/api/admin/domains":
+            return self._admin_domains_get()
         if path.startswith("/api/auth/"):
             return self._auth_route_get(path[len("/api/auth/"):])
         if path.startswith("/api/index/"):
@@ -2208,7 +2543,7 @@ class DocHandler(BaseHTTPRequestHandler):
             # notice, and - the part that actually matters - wrap real content in a
             # fake one so a cleared reader never sees it.
             text = webdoc_access.neutralise_forged_notices(text)
-            redacted, n = webdoc_access.redact_sections(cfg, self.principal, text)
+            redacted, n = webdoc_access.redact_sections(cfg, self.principal, text, doc_id=doc_id, project=self._project_name())
             data = redacted.encode("utf-8")
         # Same read-a-file-and-send path as _file, so it gets the same encoding
         # treatment - documents are Markdown, and Markdown compresses well.
@@ -2422,6 +2757,9 @@ def setup_auth(cfg, host):
             print("        (bound to %s, so that means anyone on the network)" % host)
         return
     DocHandler.users = webdoc_auth.UserStore(auth.users_file, auth.pbkdf2_iterations, secret_key=auth.secret_key())
+    DocHandler.groups = webdoc_auth.GroupStore(auth.groups_file, auth)
+    auth.group_store = DocHandler.groups
+    DocHandler.domains = webdoc_domains.DomainStore(auth.domains_file, cfg["projects"])
     DocHandler.sessions = webdoc_auth.SessionStore(
         idle_seconds=auth.session_idle_minutes * 60, absolute_seconds=auth.session_max_hours * 3600)
     DocHandler.otps = webdoc_auth.OtpStore(
@@ -2561,16 +2899,27 @@ def main():
 
     # Separate databases and resolvers make references project-local by construction.
     from webdoc_index import Index
+    domain_provider = DocHandler.domains.domain_acl_for_project if DocHandler.domains else None
     DocHandler.indexes = {
         p["name"]: Index(HERE, p["sources"], index_body=cfg.get("indexBody", False),
-                         index_dir=p["indexDir"], propagate_via=cfg.get("propagateVia", ("next",)))
+                         index_dir=p["indexDir"], propagate_via=cfg.get("propagateVia", ("next",)),
+                         project_name=p["name"], domain_provider=domain_provider)
         for p in cfg["projects"]
     }
     DocHandler.index = DocHandler.indexes[cfg["projects"][0]["name"]]
+    last_dom_ver = [DocHandler.domains.version_token() if DocHandler.domains else 0]
     def reconcile_projects():
+        dom_changed = False
+        if DocHandler.domains is not None:
+            cur_dom_ver = DocHandler.domains.version_token()
+            if cur_dom_ver != last_dom_ver[0]:
+                last_dom_ver[0] = cur_dom_ver
+                dom_changed = True
         for idx in DocHandler.indexes.values():
             try:
                 idx.reconcile()
+                if dom_changed:
+                    idx.recompute_access()
             except Exception as exc:
                 print("  ! project index reconcile failed:", exc)
     threading.Thread(target=reconcile_projects, daemon=True).start()

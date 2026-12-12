@@ -187,26 +187,38 @@ deletes its rule with it.
 
 ## Admin Console
 
-When accounts are enabled, administrators see an **Admin** button in the top
-header (and an **Admin Console…** entry in the account panel). It opens a
-three-tab management console backed by administrator-only, CSRF-protected APIs:
+When accounts are enabled, global administrators and delegated Domain
+Administrators see an **Admin** button in the top header (and an
+**Admin Console…** entry in the account panel). It opens a unified console
+backed by authenticated, CSRF-protected APIs (omitting **Accounts** and global
+delegation controls for Domain Administrators):
 
-- **Documents & Permissions** — Lists every indexed document across all sources
-  (including hidden pages), shows declared vs. inherited access rules, and lets
-  an administrator:
-  - **Create new documents** directly into any writable source with initial
-    access rules (`Unrestricted`, `Admins only`, or custom groups and specific
-    users for read/write plus `Hide completely`).
-  - **Edit per-document permissions inline** — toggle read/write groups,
-    individual user read/write access (`readUsers` / `writeUsers`), admins-only
-    lockout, or hidden visibility. Saving rewrites only the document's
-    `<!--meta-->` `access` block atomically and records a revision snapshot in
-    `.webdoc-history/`, leaving the Markdown body untouched.
-  - **Soft-delete documents** into `.webdoc-trash/` so mistakes can be recovered.
-- **Accounts** — Create accounts (password or email-OTP), assign access groups,
-  toggle administrator/disabled status, reset passwords, or reset TOTP 2FA.
-- **Trash** — Inspect soft-deleted documents per source and restore them back to
-  their original paths with one click.
+- **Projects & Domains** (`.webdoc-auth/domains.json`) — Define cascading access
+  policies (`read`, `readUsers`, `write`, `writeUsers`, `hidden`) at **Project**,
+  **Source**, or **Folder prefix** scope, and delegate scoped **Domain Admins**
+  *(Global Admins only)*. Precedence follows
+  `Project → Source → Folder → Document`: a subfolder or document inherits its
+  enclosing domain rules unless it narrows them further, and non-global admins
+  cannot widen access (or set `inherit: false`) beyond enclosing restrictions.
+  Cross-domain `next` / `assumes` links also cannot widen permissions into a
+  restricted domain.
+- **Documents & Permissions** — Lists accessible indexed documents across
+  projects (including hidden pages within the admin's scope), shows declared,
+  inherited, and enclosing domain ACLs, and lets administrators create documents,
+  edit per-document ACLs atomically without modifying the Markdown body, and
+  soft-delete documents into `.webdoc-trash/`.
+- **Groups** (`.webdoc-auth/groups.json`) — Create dynamic groups with custom
+  labels, validated hex colours (`#rgb`/`#rrggbb`), descriptions, and optional
+  domain ownership, edit seed or custom group metadata live without restarting,
+  assign members (immediately revoking affected non-global-admin sessions), and
+  delete non-protected groups while keeping referencing ACLs fail-closed.
+  Protected configuration groups (`adminGroups`, `defaultGroups`,
+  `anonymousGroups`, `aclGroups`, `writeGroups`) cannot be deleted.
+- **Accounts** *(Global Admins only)* — Create accounts, assign global access
+  groups, view delegated domain scopes, toggle administrator/disabled status,
+  reset passwords, or reset TOTP 2FA.
+- **Trash** — Inspect soft-deleted documents per project and writable source
+  within the administrator's scope and restore them back to their original paths.
 
 ## Seeing it on the map
 

@@ -6,7 +6,7 @@
 <script lang="ts">
   import {
     changePassword, setupTotp, confirmTotp, disableTotp,
-    listTokens, createToken, revokeToken,
+    listTokens, createToken, revokeToken, formatDomainScope,
   } from '/js/auth.js';
   import type { QrMatrix, ApiTokenRecord } from '/js/auth.js';
   import { uniqueStrings } from '/js/lists.js';
@@ -28,6 +28,9 @@
   const username = $derived(user ? user.username : '');
   const userEmail = $derived((user && user.email) || '');
   const isAdmin = $derived(!!(user && user.admin));
+  const isDomainAdmin = $derived(!!(user && user.domainAdmin));
+  const adminDomains = $derived((user && user.adminDomains) || []);
+  const canOpenAdmin = $derived(isAdmin || isDomainAdmin);
   const groups = $derived((user && user.groups) || []);
   const totpEnabled = $derived(!!(user && user.totpEnabled));
   const showPasswordForm = $derived(authView.loginMode !== 'email_otp');
@@ -179,13 +182,22 @@
         <div class="auth-who-name">{displayName}</div>
         <div class="auth-who-id">@{username}{#if userEmail} · {userEmail}{/if}</div>
         {#if isAdmin}<span class="auth-badge">Administrator</span>{/if}
+        {#if isDomainAdmin}<span class="auth-badge">Domain Admin</span>{/if}
         {#if totpEnabled}<span class="auth-badge">2FA Active</span>{/if}
       </div>
+      {#if adminDomains.length}
+        <p class="auth-label">Administered domains</p>
+        <div class="group-chips">
+          {#each adminDomains as scope (scope.type + ':' + scope.project + ':' + (scope.source || '') + ':' + (scope.path || ''))}
+            <span class="admin-domain-chip">{formatDomainScope(scope)}</span>
+          {/each}
+        </div>
+      {/if}
       <p class="auth-label">Your access groups</p>
       <div class="group-chips">
         {#each uniqueStrings(groups) as group (group)}<GroupChip name={group} />{:else}<span class="auth-muted">No groups</span>{/each}
       </div>
-      {#if isAdmin}<button class="btn" type="button" onclick={onManage}>Open Admin Console…</button>{/if}
+      {#if canOpenAdmin}<button class="btn" type="button" onclick={onManage}>Open Admin Console…</button>{/if}
 
       {#if showTotpSection}
         <hr class="auth-rule" />

@@ -21,16 +21,10 @@
 // The `.svelte.ts` extension is required - it is what tells the compiler to
 // process runes in a plain module rather than treat $state as an undefined name.
 import { auth, onAuthChange } from '/js/auth.js';
-import type { AuthPolicy, CurrentUser } from '/js/auth.js';
+import type { AuthPolicy, CurrentUser, DomainScope } from '/js/auth.js';
 
 /**
  * One account as GET /api/auth/users reports it, for the administrator's list.
- *
- * Spelled out here rather than in the component that draws it, because a type
- * declared inside a `.svelte` script is not importable from anywhere else - and
- * both AdminPanel and UserRow need this shape. auth.js types listUsers() only as
- * a passthrough of the server's JSON, which is honest about the wire but useless
- * to a component.
  */
 export interface AdminUser {
   username: string;
@@ -39,6 +33,7 @@ export interface AdminUser {
   totpEnabled?: boolean;
   groups?: string[];
   admin?: boolean;
+  adminDomains?: DomainScope[];
   disabled?: boolean;
 }
 
@@ -61,6 +56,8 @@ export interface AuthView {
   mcpEnabled: boolean;
   /** quoted to the visitor on the register form */
   passwordMinLength: number;
+  /** bumped whenever loadAuth() refreshes policy/groups */
+  groupsVersion: number;
 }
 
 export const authView: AuthView = $state({
@@ -73,6 +70,7 @@ export const authView: AuthView = $state({
   totp: 'optional',
   mcpEnabled: false,
   passwordMinLength: 10,
+  groupsVersion: 0,
 });
 
 /**
@@ -96,6 +94,7 @@ function pull(): void {
   authView.totp = policy.totp || 'optional';
   authView.mcpEnabled = !!auth.mcpEnabled;
   authView.passwordMinLength = policy.passwordMinLength || 10;
+  authView.groupsVersion += 1;
 }
 
 // onAuthChange() has no unsubscribe, so subscribing twice would mean two pulls

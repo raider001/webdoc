@@ -12,6 +12,7 @@
   server re-checks every one of them regardless.
 -->
 <script lang="ts">
+  import { formatDomainScope } from '/js/auth.js';
   import type { GroupSpec } from '/js/auth.js';
   import { uniqueBy } from '/js/lists.js';
   import type { AdminUser } from './stores/auth.svelte.js';
@@ -67,6 +68,10 @@
     <span class="admin-name">{user.displayName || user.username}</span>
     <span class="admin-id">@{user.username}{#if user.email} · {user.email}{/if}</span>
     {#if user.totpEnabled}<span class="auth-badge">2FA</span>{/if}
+    {#if user.admin}<span class="auth-badge">Global Admin</span>{/if}
+    {#each user.adminDomains || [] as sc (sc.type + ':' + sc.project + ':' + (sc.source || '') + ':' + (sc.path || ''))}
+      <span class="admin-domain-chip">{formatDomainScope(sc)}</span>
+    {/each}
     {#if user.disabled}<span class="auth-badge is-warn">Disabled</span>{/if}
   </div>
   <div class="admin-groups">

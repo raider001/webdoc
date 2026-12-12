@@ -60,8 +60,15 @@ export interface AuthPolicy {
   adminGroups: string[];
 }
 
+export interface DomainScope {
+  type: 'project' | 'source' | 'folder';
+  project: string;
+  source?: string;
+  path?: string;
+}
+
 /**
- * One access group as declared in config.json.
+ * One access group (seeded from config.json or managed dynamically in Admin Console).
  */
 export interface GroupSpec {
   /** the canonical (lower-case) name used in ACLs */
@@ -71,6 +78,15 @@ export interface GroupSpec {
   description: string;
   /** an operator-chosen hex colour, or null to derive one */
   color: string | null;
+  ownerScope?: DomainScope | null;
+  isSeed?: boolean;
+  protected?: boolean;
+  editable?: boolean;
+  deletable?: boolean;
+  members?: string[];
+  memberCount?: number;
+  docCount?: number;
+  domainCount?: number;
 }
 
 /**
@@ -83,6 +99,8 @@ export interface CurrentUser {
   totpEnabled?: boolean;
   groups: string[];
   admin: boolean;
+  domainAdmin?: boolean;
+  adminDomains?: DomainScope[];
   authenticated: boolean;
 }
 
@@ -102,6 +120,7 @@ export interface PublicUser {
   recoveryCodesLeft?: number;
   groups: string[];
   admin: boolean;
+  adminDomains?: DomainScope[];
   disabled: boolean;
   /** ISO timestamp, or '' when the server has none */
   created: string;
@@ -152,6 +171,7 @@ export interface AuthMeResponse {
   csrf?: string | null;
   canWrite?: boolean;
   canEditAccess?: boolean;
+  canManageAdmin?: boolean;
   needsBootstrap?: boolean;
   mcpEnabled?: boolean;
 }
@@ -189,6 +209,7 @@ export interface DocAccess {
     hidden: boolean;
     explicit: boolean;
     inheritedFrom: string[];
+    domainFrom?: string[];
   };
   canRead: boolean;
   canWrite: boolean;
@@ -211,6 +232,8 @@ export interface AuthState {
   canWrite: boolean;
   /** may add or change an access block */
   canEditAccess: boolean;
+  /** global administrator or delegated domain administrator */
+  canManageAdmin: boolean;
   /** no accounts exist yet; the first one is the admin */
   needsBootstrap: boolean;
   mcpEnabled: boolean;
@@ -223,6 +246,7 @@ export const auth: AuthState = {
   csrf: null,
   canWrite: true,          // the pre-accounts default: anyone may edit
   canEditAccess: true,
+  canManageAdmin: false,
   needsBootstrap: false,
   mcpEnabled: false,
   policy: {
@@ -262,6 +286,7 @@ function applyMe(body: AuthMeResponse) {
   auth.csrf = body.csrf || null;
   auth.canWrite = body.canWrite !== false;
   auth.canEditAccess = !!body.canEditAccess;
+  auth.canManageAdmin = !!body.canManageAdmin || !!(body.user && (body.user.admin || body.user.domainAdmin));
   auth.needsBootstrap = !!body.needsBootstrap;
   auth.mcpEnabled = !!body.mcpEnabled;
 }
@@ -538,6 +563,24 @@ export interface AdminSourceSpec {
   name: string;
   component: string;
   readOnly: boolean;
+  canCreateAtRoot?: boolean;
+  scopedPrefixes?: string[];
+}
+
+export interface AdminProjectSummary {
+  name: string;
+  title: string;
+  description?: string;
+  sources: string[];
+}
+
+export interface AdminDirectoryUser {
+  username: string;
+  displayName?: string;
+  disabled: boolean;
+  admin?: boolean;
+  groups?: string[];
+  adminDomains?: DomainScope[];
 }
 
 export interface AdminDocEffective {
@@ -548,6 +591,7 @@ export interface AdminDocEffective {
   hidden: boolean;
   explicit: boolean;
   inheritedFrom: string[];
+  domainFrom?: string[];
 }
 
 export interface AdminDocRecord {
@@ -562,10 +606,66 @@ export interface AdminDocRecord {
 }
 
 export interface AdminDocsResponse {
+  project?: string;
+  projects?: AdminProjectSummary[];
   sources: AdminSourceSpec[];
   groups: GroupSpec[];
-  users: PublicUser[];
+  users: AdminDirectoryUser[];
   docs: AdminDocRecord[];
+  domains?: {
+    key: string;
+    scope: DomainScope;
+    declared: DeclaredAccess | null;
+    effective: AdminDocEffective | null;
+  }[];
+  readOnly: boolean;
+  isGlobalAdmin?: boolean;
+  adminDomains?: DomainScope[];
+}
+
+export interface AdminDomainPolicy {
+  key: string;
+  scope: DomainScope;
+  declared: DeclaredAccess | null;
+  effective: AdminDocEffective | null;
+  enclosing?: AdminDocEffective | null;
+  admins: string[];
+  canEditAccess: boolean;
+  canEditAdmins: boolean;
+}
+
+export interface AdminDomainSourceNode extends AdminDomainPolicy {
+  name: string;
+  component: string;
+  readOnly: boolean;
+  canCreateFolder: boolean;
+  scopedPrefixes: string[];
+}
+
+export interface AdminDomainProjectNode extends AdminDomainPolicy {
+  name: string;
+  title: string;
+  description: string;
+  sources: AdminDomainSourceNode[];
+}
+
+export interface AdminDomainsResponse {
+  projects: AdminDomainProjectNode[];
+  folderPolicies: AdminDomainPolicy[];
+  groups: GroupSpec[];
+  users: AdminDirectoryUser[];
+  isGlobalAdmin: boolean;
+  adminDomains: DomainScope[];
+  readOnly: boolean;
+}
+
+export interface AdminGroupsResponse {
+  groups: GroupSpec[];
+  protectedGroups: string[];
+  users: AdminDirectoryUser[];
+  projects: AdminProjectSummary[];
+  isGlobalAdmin: boolean;
+  adminDomains: DomainScope[];
   readOnly: boolean;
 }
 
@@ -578,29 +678,45 @@ export interface TrashItem {
   deletedBy: string;
 }
 
-export async function listAdminDocs(): Promise<AdminDocsResponse | null> {
+export function formatDomainScope(scope: DomainScope | null | undefined): string {
+  if (!scope) return 'Global';
+  if (scope.type === 'project') return 'Project: ' + scope.project;
+  if (scope.type === 'source') return 'Source: ' + (scope.source || '');
+  return 'Folder: ' + (scope.path || '');
+}
+
+async function fetchAdminJson<T>(url: string, explicitProject?: string): Promise<T | null> {
   try {
-    const res = await projectFetch('/api/admin/docs', { cache: 'no-store', credentials: 'same-origin' });
+    const res = explicitProject
+      ? await fetch(url + (url.includes('?') ? '&' : '?') + 'project=' + encodeURIComponent(explicitProject), {
+        cache: 'no-store', credentials: 'same-origin',
+      })
+      : await projectFetch(url, { cache: 'no-store', credentials: 'same-origin' });
     if (!res.ok) return null;
     return await res.json();
   } catch (e) { return null; }
 }
 
-async function postAdminDoc(action: string, payload: Record<string, unknown>): Promise<AuthReply & { id?: string; trashId?: string }> {
+async function postAdminJson<T extends Record<string, unknown>>(url: string, payload: Record<string, unknown>, explicitProject?: string): Promise<AuthReply & T> {
   try {
-    const res = await apiFetch('/api/admin/docs/' + action, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    let body: Partial<AuthReply & { id?: string; trashId?: string }> = {};
+    const targetUrl = explicitProject
+      ? url + (url.includes('?') ? '&' : '?') + 'project=' + encodeURIComponent(explicitProject)
+      : url;
+    const res = explicitProject
+      ? await apiFetch(targetUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+      : await apiFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    let body: Partial<AuthReply & T> = {};
     try { body = await res.json(); } catch (e) {}
     return res.ok
-      ? Object.assign({ ok: true }, body)
-      : Object.assign({ ok: false, error: body.error || ('Request failed (' + res.status + ')') }, body);
+      ? Object.assign({ ok: true }, body) as AuthReply & T
+      : Object.assign({ ok: false, error: body.error || ('Request failed (' + res.status + ')') }, body) as AuthReply & T;
   } catch (e) {
-    return { ok: false, error: 'Could not reach the server. ' + (errorMessage(e) || '') };
+    return { ok: false, error: 'Could not reach the server. ' + (errorMessage(e) || '') } as AuthReply & T;
   }
+}
+
+export function listAdminDocs(project?: string): Promise<AdminDocsResponse | null> {
+  return fetchAdminJson<AdminDocsResponse>('/api/admin/docs', project);
 }
 
 export function createAdminDoc(payload: {
@@ -609,42 +725,81 @@ export function createAdminDoc(payload: {
   title?: string;
   body?: string;
   access?: DeclaredAccess | null;
+  project?: string;
 }): Promise<AuthReply & { id?: string }> {
-  return postAdminDoc('create', payload);
+  const { project, ...rest } = payload;
+  return postAdminJson<{ id?: string }>('/api/admin/docs/create', rest, project);
 }
 
-export function updateDocAccess(id: string, access: DeclaredAccess | null): Promise<AuthReply & { id?: string }> {
-  return postAdminDoc('access', { id, access });
+export function updateDocAccess(id: string, access: DeclaredAccess | null, project?: string): Promise<AuthReply & { id?: string }> {
+  return postAdminJson<{ id?: string }>('/api/admin/docs/access', { id, access }, project);
 }
 
-export function deleteAdminDoc(id: string): Promise<AuthReply & { id?: string; trashId?: string }> {
-  return postAdminDoc('delete', { id });
+export function deleteAdminDoc(id: string, project?: string): Promise<AuthReply & { id?: string; trashId?: string }> {
+  return postAdminJson<{ id?: string; trashId?: string }>('/api/admin/docs/delete', { id }, project);
 }
 
-export async function listTrash(source: string): Promise<TrashItem[]> {
-  try {
-    const res = await projectFetch('/api/trash/' + encodeURIComponent(source), { cache: 'no-store', credentials: 'same-origin' });
-    if (!res.ok) return [];
-    const data = await res.json();
-    return Array.isArray(data.items) ? data.items : [];
-  } catch (e) { return []; }
+export function listAdminGroups(): Promise<AdminGroupsResponse | null> {
+  return fetchAdminJson<AdminGroupsResponse>('/api/admin/groups');
 }
 
-export async function restoreTrash(source: string, trashId: string): Promise<AuthReply & { id?: string }> {
-  try {
-    const res = await apiFetch('/api/trash/' + encodeURIComponent(source) + '/restore', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trashId }),
-    });
-    let body: Partial<AuthReply & { id?: string }> = {};
-    try { body = await res.json(); } catch (e) {}
-    return res.ok
-      ? Object.assign({ ok: true }, body)
-      : Object.assign({ ok: false, error: body.error || ('Request failed (' + res.status + ')') }, body);
-  } catch (e) {
-    return { ok: false, error: 'Could not reach the server. ' + (errorMessage(e) || '') };
-  }
+export function createAdminGroup(payload: {
+  name: string;
+  label?: string;
+  description?: string;
+  color?: string | null;
+  ownerScope?: DomainScope | null;
+}): Promise<AuthReply & { group?: GroupSpec }> {
+  return postAdminJson<{ group?: GroupSpec }>('/api/admin/groups/create', payload);
+}
+
+export function updateAdminGroup(payload: {
+  name: string;
+  label?: string;
+  description?: string;
+  color?: string | null;
+  ownerScope?: DomainScope | null;
+}): Promise<AuthReply & { group?: GroupSpec }> {
+  return postAdminJson<{ group?: GroupSpec }>('/api/admin/groups/update', payload);
+}
+
+export function deleteAdminGroup(name: string): Promise<AuthReply & {
+  deleted?: string;
+  removedFromUsers?: string[];
+  referencedDocs?: string[];
+  referencedDomains?: string[];
+}> {
+  return postAdminJson('/api/admin/groups/delete', { name });
+}
+
+export function updateGroupMembers(payload: {
+  name: string;
+  members?: string[];
+  add?: string[];
+  remove?: string[];
+}): Promise<AuthReply & { changedUsers?: string[] }> {
+  return postAdminJson('/api/admin/groups/members', payload);
+}
+
+export function listAdminDomains(): Promise<AdminDomainsResponse | null> {
+  return fetchAdminJson<AdminDomainsResponse>('/api/admin/domains');
+}
+
+export function updateDomainAccess(scope: DomainScope, access: DeclaredAccess | null): Promise<AuthReply & { key?: string; policy?: AdminDomainPolicy | null }> {
+  return postAdminJson('/api/admin/domains/access', { scope, access });
+}
+
+export function updateDomainAdmins(scope: DomainScope, admins: string[]): Promise<AuthReply & { key?: string; admins?: string[] }> {
+  return postAdminJson('/api/admin/domains/admins', { scope, admins });
+}
+
+export async function listTrash(source: string, project?: string): Promise<TrashItem[]> {
+  const data = await fetchAdminJson<{ items?: TrashItem[] }>('/api/trash/' + encodeURIComponent(source), project);
+  return data && Array.isArray(data.items) ? data.items : [];
+}
+
+export function restoreTrash(source: string, trashId: string, project?: string): Promise<AuthReply & { id?: string }> {
+  return postAdminJson<{ id?: string }>('/api/trash/' + encodeURIComponent(source) + '/restore', { trashId }, project);
 }
 
 // ---- scoped API / MCP tokens ----------------------------------------------
