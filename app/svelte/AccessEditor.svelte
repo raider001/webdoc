@@ -63,13 +63,25 @@
     return list.filter(v => v !== value);
   }
 
-  function applyPreset(preset: 'clear' | 'admins_only'): void {
+  function isReadOnlyGroup(spec: GroupSpec): boolean {
+    return !!spec.readOnly || spec.name.toLowerCase() === 'guest';
+  }
+
+  const writableGroups = $derived(uniqueBy(groups, g => g.name).filter(g => !isReadOnlyGroup(g)));
+
+  function applyPreset(preset: 'clear' | 'admins_only' | 'public_guest'): void {
     if (preset === 'clear') {
       adminsOnly = false;
       readGroups = [];
       readUsers = [];
       writeGroups = [];
       writeUsers = [];
+      hidden = false;
+    } else if (preset === 'public_guest') {
+      adminsOnly = false;
+      readGroups = ['guest'];
+      readUsers = [];
+      writeGroups = writeGroups.filter(g => g !== 'guest');
       hidden = false;
     } else {
       adminsOnly = true;
@@ -86,10 +98,11 @@
       onSave({ adminsOnly: true, hidden });
       return;
     }
+    const cleanWriteGroups = writeGroups.filter(g => g.toLowerCase() !== 'guest');
     const acc: DeclaredAccess = {};
     if (readGroups.length) acc.read = readGroups;
     if (readUsers.length) acc.readUsers = readUsers;
-    if (writeGroups.length) acc.write = writeGroups;
+    if (cleanWriteGroups.length) acc.write = cleanWriteGroups;
     if (writeUsers.length) acc.writeUsers = writeUsers;
     if (hidden) acc.hidden = true;
     onSave(Object.keys(acc).length ? acc : null);
@@ -127,6 +140,9 @@
   <div class="admin-preset-bar">
     <span class="auth-muted">Quick presets:</span>
     <button type="button" class="btn btn-sm" onclick={() => applyPreset('clear')}>{clearLabel}</button>
+    {#if groups.some(g => g.name.toLowerCase() === 'guest')}
+      <button type="button" class="btn btn-sm" onclick={() => applyPreset('public_guest')}>Public (guest read-only)</button>
+    {/if}
     <button type="button" class="btn btn-sm" onclick={() => applyPreset('admins_only')}>Admins only (hidden)</button>
   </div>
 
@@ -187,7 +203,7 @@
       <div class="admin-perm-col">
         <p class="auth-label">Who can edit — Groups</p>
         <div class="admin-groups">
-          {#each uniqueBy(groups, g => g.name) as spec (spec.name)}
+          {#each writableGroups as spec (spec.name)}
             <label class="admin-group">
               <input
                 type="checkbox"
@@ -197,6 +213,9 @@
             </label>
           {/each}
         </div>
+        {#if groups.some(g => isReadOnlyGroup(g))}
+          <span class="auth-hint">Read-only groups (<code>guest</code>) can never be granted edit rights.</span>
+        {/if}
         <p class="auth-label">Who can edit — Specific users</p>
         <div class="admin-user-picks">
           {#each pickableUsers as u (u.username)}

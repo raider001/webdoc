@@ -187,7 +187,14 @@ export function setupAccountButton(): void {
     : showSignInWall().then(() => location.reload())));
   if (adminBtn) {
     adminBtn.addEventListener('click', () => {
-      if (auth.user && (auth.user.admin || auth.user.domainAdmin)) openAdminPanel('docs');
+      if (!auth.user || (!auth.user.admin && !auth.user.domainAdmin)) return;
+      if (document.body.classList.contains('is-admin-view') && app.closeAdminView) {
+        app.closeAdminView();
+      } else if (app.openAdminView) {
+        app.openAdminView('domains');
+      } else {
+        openAdminPanel('domains');
+      }
     });
   }
   onAuthChange(render);
@@ -200,8 +207,12 @@ export function setupAccountButton(): void {
 // ---- the account panel & admin console ------------------------------------
 export type AdminPanelTab = 'domains' | 'docs' | 'groups' | 'accounts' | 'trash';
 
-export function openAdminPanel(initialTab: AdminPanelTab = 'docs'): void {
+export function openAdminPanel(initialTab: AdminPanelTab = 'domains'): void {
   if (!auth.user || (!auth.user.admin && !auth.user.domainAdmin)) return;
+  if (app.openAdminView) {
+    app.openAdminView(initialTab);
+    return;
+  }
   loadIslands().then(mod => mod.openAdminPanel({
     initialTab,
     onNavigate: (id: string) => { if (app.navigate) app.navigate(id); },
@@ -214,7 +225,47 @@ export function openAdminPanel(initialTab: AdminPanelTab = 'docs'): void {
     onAuthChanged: () => {
       void loadAuth();
     },
+    onProjectsChanged: () => {
+      if (app.refreshSite) void app.refreshSite();
+    },
   }));
+}
+
+export function adminPagePanel(
+  initialTab: AdminPanelTab,
+  opts: {
+    onClose: () => void;
+    onNavigate?: (id: string) => void;
+    onTabChange?: (tab: AdminPanelTab) => void;
+  },
+): HTMLElement {
+  const host = mountHost('div');
+  loadIslands().then(mod => {
+    if (!host.isConnected) return;
+    const instance = mod.mountAdminPage(host, {
+      initialTab,
+      onClose: opts.onClose,
+      onNavigate: (id: string) => {
+        if (opts.onNavigate) opts.onNavigate(id);
+        else if (app.navigate) app.navigate(id);
+      },
+      onDocsChanged: () => {
+        invalidateAccess();
+        invalidateGraphModel();
+        if (app.invalidateTree) app.invalidateTree();
+        void requestMapRebuild();
+      },
+      onAuthChanged: () => {
+        void loadAuth();
+      },
+      onProjectsChanged: () => {
+        if (app.refreshSite) void app.refreshSite();
+      },
+      onTabChange: opts.onTabChange,
+    });
+    if (app.registerMounted) app.registerMounted(host, instance.destroy);
+  });
+  return host;
 }
 
 export function openAccountPanel(): void {
@@ -224,7 +275,7 @@ export function openAccountPanel(): void {
     // already rendered was fetched as somebody, and the anonymous reader must
     // not inherit it.
     onSignOut: () => signOut().then(() => location.reload()),
-    onOpenAdmin: (tab) => openAdminPanel(tab || (auth.user && auth.user.admin ? 'accounts' : 'domains')),
+    onOpenAdmin: (tab) => openAdminPanel(tab || 'domains'),
   }));
 }
 

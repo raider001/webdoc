@@ -53,11 +53,14 @@ export interface AuthPolicy {
   requireApproval: boolean;
   /** unrestricted documents readable signed out */
   publicRead: boolean;
+  /** at least one project/domain/doc grants public guest read-only access */
+  guestReadable?: boolean;
   loginMode?: 'password' | 'email_otp' | 'both';
   totp?: 'off' | 'optional' | 'admins' | 'required';
   passwordMinLength: number;
   groups: GroupSpec[];
   adminGroups: string[];
+  readonlyGroups?: string[];
 }
 
 export interface DomainScope {
@@ -81,6 +84,7 @@ export interface GroupSpec {
   ownerScope?: DomainScope | null;
   isSeed?: boolean;
   protected?: boolean;
+  readOnly?: boolean;
   editable?: boolean;
   deletable?: boolean;
   members?: string[];
@@ -511,7 +515,7 @@ export function inAnyGroup(groups: string[]): boolean {
  * server wants accounts, nobody is signed in, and reading is not public.
  */
 export function signInRequired(): boolean {
-  return !!(auth.enabled && !auth.user && !auth.policy.publicRead);
+  return !!(auth.enabled && !auth.user && !auth.policy.publicRead && !auth.policy.guestReadable);
 }
 
 // ---- per-document access --------------------------------------------------
@@ -647,6 +651,8 @@ export interface AdminDomainProjectNode extends AdminDomainPolicy {
   name: string;
   title: string;
   description: string;
+  defaultDoc?: string;
+  dynamic?: boolean;
   sources: AdminDomainSourceNode[];
 }
 
@@ -656,6 +662,7 @@ export interface AdminDomainsResponse {
   groups: GroupSpec[];
   users: AdminDirectoryUser[];
   isGlobalAdmin: boolean;
+  canCreateProject?: boolean;
   adminDomains: DomainScope[];
   readOnly: boolean;
 }
@@ -792,6 +799,29 @@ export function updateDomainAccess(scope: DomainScope, access: DeclaredAccess | 
 
 export function updateDomainAdmins(scope: DomainScope, admins: string[]): Promise<AuthReply & { key?: string; admins?: string[] }> {
   return postAdminJson('/api/admin/domains/admins', { scope, admins });
+}
+
+export function createAdminProject(payload: {
+  name: string;
+  title: string;
+  description?: string;
+  sourceName?: string;
+  component?: string;
+}): Promise<AuthReply & { project?: AdminProjectSummary & { defaultDoc?: string; dynamic?: boolean } }> {
+  return postAdminJson('/api/admin/projects/create', payload);
+}
+
+export function updateAdminProject(payload: {
+  name: string;
+  title?: string;
+  description?: string;
+  defaultDoc?: string;
+}): Promise<AuthReply & { project?: AdminProjectSummary & { defaultDoc?: string; dynamic?: boolean } }> {
+  return postAdminJson('/api/admin/projects/update', payload);
+}
+
+export function deleteAdminProject(name: string, confirmName: string): Promise<AuthReply & { deleted?: string }> {
+  return postAdminJson('/api/admin/projects/delete', { name, confirmName });
 }
 
 export async function listTrash(source: string, project?: string): Promise<TrashItem[]> {

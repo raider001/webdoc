@@ -1,11 +1,18 @@
 import type { SiteConfig } from './catalog.js';
 import { menuIndex, projectMenuModel, projectUrl } from './project-navigation.js';
 
+let menuBound = false;
+let menuItems: HTMLButtonElement[] = [];
+let menuProjects: { name: string }[] = [];
+let menuCurrent: string | null = null;
+
 export function setupProjectMenu(site: SiteConfig, guard: () => Promise<boolean>, go = (url: string) => location.assign(url)): void {
   const button = document.getElementById('brand') as HTMLButtonElement;
   const menu = document.getElementById('projectMenu')!;
   const projects = site.projects || [];
   const current = site.startPage ? null : site.project || null;
+  menuProjects = projects;
+  menuCurrent = current;
   const title = projects.find(p => p.name === current)?.title || site.siteTitle || 'WebDocs';
   if (site.brand?.logoUrl) {
     button.classList.add('has-logo');
@@ -28,7 +35,8 @@ export function setupProjectMenu(site: SiteConfig, guard: () => Promise<boolean>
     button.setAttribute('aria-expanded', 'false');
     if (restore) button.focus();
   };
-  const items = projectMenuModel(projects, current).map(entry => {
+  menu.textContent = '';
+  menuItems = projectMenuModel(projects, current).map(entry => {
     const item = document.createElement('button');
     item.type = 'button'; item.tabIndex = -1;
     item.setAttribute('role', 'menuitem');
@@ -47,9 +55,12 @@ export function setupProjectMenu(site: SiteConfig, guard: () => Promise<boolean>
     menu.appendChild(item);
     return item;
   });
+  if (menuBound && button.dataset.wdProjectMenuBound === '1') return;
+  menuBound = true;
+  button.dataset.wdProjectMenuBound = '1';
   const open = (last = false) => {
     menu.hidden = false; button.setAttribute('aria-expanded', 'true');
-    items[last ? items.length - 1 : Math.max(0, projects.findIndex(p => p.name === current))]?.focus();
+    menuItems[last ? menuItems.length - 1 : Math.max(0, menuProjects.findIndex(p => p.name === menuCurrent))]?.focus();
   };
   button.addEventListener('click', () => menu.hidden ? open() : close());
   button.addEventListener('keydown', event => {
@@ -61,7 +72,7 @@ export function setupProjectMenu(site: SiteConfig, guard: () => Promise<boolean>
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); }
     else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
       event.preventDefault();
-      items[menuIndex(event.key, items.indexOf(document.activeElement as HTMLButtonElement), items.length)]?.focus();
+      menuItems[menuIndex(event.key, menuItems.indexOf(document.activeElement as HTMLButtonElement), menuItems.length)]?.focus();
     } else if (event.key === 'Tab') close(false);
   });
   document.addEventListener('click', event => {

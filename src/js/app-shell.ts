@@ -127,6 +127,12 @@ export function isoDate(d: Date): string { return d.getFullYear() + '-' + String
 export interface AppRegistry {
   /** route to a document */
   navigate?: (id: string) => void;
+  /** open the dedicated Admin Console view at the given tab */
+  openAdminView?: (tab?: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash') => void;
+  /** close the dedicated Admin Console view and return to docs */
+  closeAdminView?: () => void;
+  /** reload /site.json and refresh header project switcher after dynamic project changes */
+  refreshSite?: () => Promise<void>;
   /** show an error in place of the document view */
   showError?: (msg: string) => void;
   /** close the mobile nav drawer, if open */

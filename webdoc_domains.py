@@ -417,6 +417,12 @@ class DomainStore:
                     key = scope_key(scope)
                     raw_acc = rec.get("access")
                     access = dict(raw_acc) if isinstance(raw_acc, dict) else None
+                    if access and isinstance(access.get("write"), list):
+                        w_clean = [g for g in webdoc_auth.normalize_groups(access["write"]) if g != webdoc_auth.GUEST_GROUP]
+                        if w_clean:
+                            access["write"] = w_clean
+                        else:
+                            access.pop("write", None)
                     admins = sorted({
                         webdoc_auth.normalize_username(u)
                         for u in (rec.get("admins") or ())
@@ -455,6 +461,41 @@ class DomainStore:
             os.replace(tmp, self.path)
             self._stat_sig = self._file_sig()
             self._version += 1
+
+    def set_projects_cfg(self, projects_cfg):
+        """Update the known project/source list after live project creation or deletion."""
+        with self._lock:
+            self.projects_cfg = list(projects_cfg or ())
+            self._stat_sig = None
+            self._load()
+
+    def remove_project_policies(self, project_name):
+        """Drop all domain policies scoped to `project_name`."""
+        changed = False
+        with self._lock:
+            self._maybe_reload()
+            for key in list(self._policies):
+                sc = self._policies[key].get("scope") or {}
+                if sc.get("project") == project_name:
+                    del self._policies[key]
+                    changed = True
+            if changed:
+                self._save()
+        return changed
+
+    def project_has_guest_read(self, project_name):
+        """True when any domain policy in `project_name` grants `guest` read access."""
+        with self._lock:
+            self._maybe_reload()
+            for rec in self._policies.values():
+                sc = rec.get("scope") or {}
+                if sc.get("project") != project_name:
+                    continue
+                acc = rec.get("access") or {}
+                r = acc.get("read")
+                if isinstance(r, list) and webdoc_auth.GUEST_GROUP in webdoc_auth.normalize_groups(r):
+                    return True
+        return False
 
     def version_token(self):
         with self._lock:
@@ -510,6 +551,12 @@ class DomainStore:
             cur = self._policies.get(key)
             admins = list(cur["admins"]) if cur else []
             clean_acc = dict(access_obj) if isinstance(access_obj, dict) and access_obj else None
+            if clean_acc and isinstance(clean_acc.get("write"), list):
+                w_clean = [g for g in webdoc_auth.normalize_groups(clean_acc["write"]) if g != webdoc_auth.GUEST_GROUP]
+                if w_clean:
+                    clean_acc["write"] = w_clean
+                else:
+                    clean_acc.pop("write", None)
             if clean_acc is None and not admins:
                 self._policies.pop(key, None)
             else:

@@ -33,6 +33,7 @@ import webdoc_audit
 import webdoc_auth
 import webdoc_domains
 import webdoc_mail
+import webdoc_projects
 import webdoc_qr
 import webdoc_tokens
 
@@ -333,7 +334,12 @@ def load_config(path):
         propagate_via = ["next"]
     # The account files must never be reachable through a source mount, however the
     # operator has arranged their folders.
-    for sensitive_dir in {auth.auth_dir, os.path.dirname(auth.groups_file), os.path.dirname(auth.domains_file)}:
+    for sensitive_dir in {
+        auth.auth_dir,
+        os.path.dirname(auth.groups_file),
+        os.path.dirname(auth.domains_file),
+        os.path.dirname(auth.projects_file),
+    }:
         if _within(sensitive_dir, APP_DIR) or _within(APP_DIR, sensitive_dir):
             raise SystemExit(
                 "config error: the auth folder %s overlaps the served app folder %s; "
@@ -343,6 +349,24 @@ def load_config(path):
                 raise SystemExit(
                     "config error: the auth folder %s overlaps the source '%s' (%s); "
                     "move auth files outside every served source" % (sensitive_dir, src["name"], src["path"]))
+    # Dynamic projects root (for creating projects from the Admin Console).
+    raw_projects_dir = os.environ.get("WEBDOC_PROJECTS_DIR") or cfg.get("projectsDir")
+    explicit_projects_dir = bool(raw_projects_dir)
+    if raw_projects_dir:
+        projects_dir = os.path.abspath(os.path.join(config_dir, str(raw_projects_dir)))
+    else:
+        projects_dir = os.path.abspath(os.path.join(config_dir, "projects"))
+    proj_dir_conflicts = (
+        _within(projects_dir, APP_DIR) or _within(APP_DIR, projects_dir)
+        or _within(projects_dir, auth.auth_dir) or _within(auth.auth_dir, projects_dir)
+        or any(_within(projects_dir, s["path"]) or _within(s["path"], projects_dir) for s in sources)
+    )
+    if proj_dir_conflicts:
+        if explicit_projects_dir:
+            raise SystemExit(
+                "config error: projectsDir %s overlaps APP_DIR, auth folder, or a configured source" % projects_dir
+            )
+        projects_dir = None
     for sensitive_file in [auth.tokens_file, auth.audit_file, auth.smtp.sink_file]:
         if not sensitive_file:
             continue
@@ -374,7 +398,11 @@ def load_config(path):
         "maxConnectionsPerIp": max(4, min(512, _as_int(cfg.get("maxConnectionsPerIp"), 64))),
         "mcp": mcp_cfg,
         "projects": projects,
+        "staticProjects": [dict(p, sources=[dict(s) for s in p["sources"]]) for p in projects],
+        "projectsDir": projects_dir,
+        "baseIndexDir": os.path.abspath(os.path.join(config_dir, base_index)),
         "legacy": legacy,
+        "_config_legacy": legacy,
         "siteTitle": site_title,
         "brand": brand,
         "defaultDoc": cfg.get("defaultDoc"),
@@ -610,6 +638,8 @@ class DocHandler(BaseHTTPRequestHandler):
     users = None      # webdoc_auth.UserStore  (None when auth is disabled)
     groups = None     # webdoc_auth.GroupStore (None when auth is disabled)
     domains = None    # webdoc_domains.DomainStore (None when auth is disabled)
+    projects = None   # webdoc_projects.ProjectStore (None when disabled)
+    projects_lock = threading.RLock()
     sessions = None   # webdoc_auth.SessionStore
     # Document writes are serialised. The window between "may they write this?"
     # and the write itself is small but real, and an interleaved pair of PUTs can
@@ -678,6 +708,21 @@ class DocHandler(BaseHTTPRequestHandler):
                     self.session = sess
                 else:
                     self.sessions.destroy_user(sess["username"])
+        # When an anonymous visitor lands without an explicit ?project= or /docs/<src>
+        # on a private default project, automatically switch to the first guest-readable
+        # project (if any exists) so public projects open directly.
+        if (cfg.enabled and not self.principal.authenticated and not cfg.public_read
+                and not getattr(self, "_explicit_project_request", False)
+                and not self._project_guest_readable(proj_name)):
+            root_cfg = type(self).config
+            for cand in (root_cfg.get("projects") or ()):
+                if self._project_guest_readable(cand["name"]):
+                    self.project = cand
+                    proj_name = cand["name"]
+                    self.config = dict(root_cfg, sources=cand["sources"], defaultDoc=cand.get("defaultDoc"))
+                    if self.indexes is not None:
+                        self.index = self.indexes.get(proj_name)
+                    break
         ready = bool(self.index) and self.index.state == "ready"
         acl = self.index.access_map() if (cfg.enabled and ready) else {}
         self.gate = webdoc_access.Gate(cfg, self.principal, acl, ready=ready or not cfg.enabled, project=proj_name)
@@ -686,6 +731,7 @@ class DocHandler(BaseHTTPRequestHandler):
         cfg = type(self).config
         projects = cfg.get("projects")
         if not projects:
+            self._explicit_project_request = False
             return
         url = urllib.parse.urlsplit(self.path)
         qs = urllib.parse.parse_qs(url.query)
@@ -698,6 +744,7 @@ class DocHandler(BaseHTTPRequestHandler):
             ref = qs.get("doc", [None])[0] or qs.get("src", [None])[0]
             if ref and "/" in str(ref).strip("/"):
                 source = str(ref).strip("/").split("/", 1)[0]
+        self._explicit_project_request = bool(requested or source)
         owner = next((p for p in projects if any(s["name"] == source for s in p["sources"])), None)
         project = next((p for p in projects if p["name"] == requested), None) if requested else owner or projects[0]
         if not project or (owner and project is not owner):
@@ -1039,6 +1086,8 @@ class DocHandler(BaseHTTPRequestHandler):
         principal = getattr(self, "principal", None)
         if principal is None:
             return set() if cfg.enabled else set(groups_map.keys())
+        if cfg.enabled and not principal.authenticated and not cfg.public_read:
+            return {webdoc_auth.GUEST_GROUP}
         if getattr(principal, "admin", False):
             return set(groups_map.keys())
         is_scope_adm = getattr(principal, "is_admin_for_scope", None)
@@ -1057,11 +1106,63 @@ class DocHandler(BaseHTTPRequestHandler):
                             vis.add(g)
         return vis
 
-    def _readable_site(self):
-        """Whether this caller may see ANY document data at all: signed in, or the
-        library is configured as publicly readable."""
+    def _project_guest_readable(self, project_name):
+        """True when anonymous `guest` visitors have read access to at least one doc/domain in `project_name`."""
         cfg = self.config["auth"]
-        return (not cfg.enabled) or self.principal.authenticated or cfg.public_read
+        if not cfg.enabled or cfg.public_read:
+            return True
+        if not project_name:
+            return False
+        dom_store = getattr(self, "domains", None)
+        if dom_store is not None and dom_store.project_has_guest_read(project_name):
+            return True
+        indexes = getattr(self, "indexes", None)
+        idx = indexes.get(project_name) if isinstance(indexes, dict) else (self.index if project_name == self._project_name() else None)
+        if idx is not None and idx.state == "ready" and idx.has_guest_readable_doc():
+            return True
+        return False
+
+    def _any_guest_readable(self):
+        cfg = self.config["auth"]
+        if not cfg.enabled or cfg.public_read:
+            return True
+        root_cfg = type(self).config
+        return any(self._project_guest_readable(p["name"]) for p in (root_cfg.get("projects") or ()))
+
+    def _project_visible_to_caller(self, proj):
+        """Whether `proj` should appear in `/site.json`'s project switcher for this caller."""
+        cfg = self.config["auth"]
+        if not cfg.enabled or self.principal.admin:
+            return True
+        pname = proj["name"]
+        if not self.principal.authenticated:
+            return self._project_guest_readable(pname)
+        proj_scope = {"type": "project", "project": pname}
+        if any(webdoc_domains.scopes_overlap(s, proj_scope) for s in self.principal.domain_scopes):
+            return True
+        dom_store = getattr(self, "domains", None)
+        if dom_store is not None:
+            pol = dom_store.get_policy("project:" + pname)
+            if pol and isinstance(pol.get("access"), dict) and pol["access"].get("hidden"):
+                spec = webdoc_access.normalize_access(pol["access"])
+                if not webdoc_access.can_read(cfg, self.principal, spec):
+                    indexes = getattr(self, "indexes", None) or {}
+                    idx = indexes.get(pname)
+                    if not idx or idx.state != "ready":
+                        return False
+                    acl = idx.access_map()
+                    g = webdoc_access.Gate(cfg, self.principal, acl, ready=True, project=pname)
+                    c = idx._conn()
+                    if not any(not g.is_hidden(r["id"]) for r in c.execute("SELECT id FROM doc")):
+                        return False
+        return True
+
+    def _readable_site(self):
+        """Whether this caller may see ANY document data in the active project."""
+        cfg = self.config["auth"]
+        if (not cfg.enabled) or self.principal.authenticated or cfg.public_read:
+            return True
+        return self._project_guest_readable(self._project_name())
 
     def _access_info(self, doc_id):
         """What the editor's access panel needs: this document's declared block,
@@ -1167,8 +1268,9 @@ class DocHandler(BaseHTTPRequestHandler):
                 max_age=cfg.session_max_hours * 3600))
         include_groups = self._readable_site()
         vis_groups = self._visible_group_names() if include_groups else None
+        guest_any = self._any_guest_readable()
         return self._json(200, {
-            "auth": cfg.to_json(include_groups=include_groups, visible_groups=vis_groups),
+            "auth": cfg.to_json(include_groups=include_groups, visible_groups=vis_groups, guest_readable=guest_any),
             "user": self.principal.to_json() if self.principal.authenticated else None,
             "csrf": csrf,
             "canWrite": not self.config.get("readOnly") and webdoc_access.can_write(cfg, self.principal, webdoc_access.UNRESTRICTED),
@@ -1750,23 +1852,43 @@ class DocHandler(BaseHTTPRequestHandler):
     def _asset_readable(self, source, rel_child):
         """Whether a non-Markdown file (an image, an XML report) may be served.
 
-        F-01 hardened rule:
-        1. Determine the asset's nearest ancestor folder holding documents.
-        2. If that folder holds ONLY unreadable documents (a restricted-only
-           chapter/folder), cross-folder referrers from outside that folder are
-           IGNORED so an attacker cannot unlock restricted assets by linking to
-           them from a public page.
-        3. Otherwise (a mixed or public folder, such as a shared logo beside a
-           locked page at root), referencing documents govern visibility, falling
-           back to all sibling documents in the nearest non-empty folder.
+        Hardened multi-layer policy:
+        1. Enforce site readability and direct domain policy (Project->Source->Folder)
+           so assets in empty/doc-less private domains are never exposed.
+        2. Determine the asset's nearest ancestor folder holding documents.
+        3. If the asset has unrestricted (`public_body`) referrers:
+           - Inside a restricted-only folder, cross-folder referrers are ignored
+             (prevents F-01 cross-folder referrer hijacking).
+           - Otherwise any readable referrer grants access.
+        4. If the asset is referenced ONLY inside restricted <!--access start--> sections,
+           require read permission on BOTH the owning document and every enclosing section
+           spec (prevents leaking restricted-section images in public folders).
+        5. Otherwise (unreferenced file), require domain read access and `all_readable`
+           across the nearest document-bearing folder (and explicit guest read if anonymous).
         """
         if blocked_path(self._source(source), rel_child):
             return False
         if self.gate.unrestricted:
             return True
-        if not self.index:
-            return self._readable_site()
+        if not self._readable_site():
+            return False
+        cfg = self.config["auth"]
         asset_path = source + "/" + rel_child
+        proj_name = self._project_name()
+
+        dom_eff = None
+        dom_store = getattr(self, "domains", None)
+        if dom_store is not None:
+            pmap = dom_store.policies_map()
+            dom_eff = webdoc_domains.cascade_domain_access(
+                pmap, webdoc_domains.ancestor_keys_for_doc(proj_name, asset_path)
+            )
+
+        if not self.index:
+            if dom_eff is not None:
+                return webdoc_access.can_read(cfg, self.principal, dom_eff)
+            return self._readable_site()
+
         folder = asset_path.rsplit("/", 1)[0]
 
         # Inspect nearest document-bearing folder (memoised per request).
@@ -1790,8 +1912,38 @@ class DocHandler(BaseHTTPRequestHandler):
                 # inside the SAME restricted folder subtree (never cross-folder links).
                 prefix_lc = anchor_folder.lower() + "/"
                 scoped = [d for d in referrers if d.lower().startswith(prefix_lc)]
-                return any(self.gate.can_read(d) for d in scoped)
-            return any(self.gate.can_read(d) for d in referrers)
+                if any(self.gate.can_read(d) for d in scoped):
+                    return True
+            elif any(self.gate.can_read(d) for d in referrers):
+                return True
+            # Public referrers exist but none are readable by this caller: check whether
+            # they are allowed via a restricted section referrer before denying.
+            sec_fn = getattr(self.index, "section_asset_specs", None)
+            sec_refs = sec_fn(asset_path) if callable(sec_fn) else []
+            if sec_refs:
+                for doc_id, specs in sec_refs:
+                    if self.gate.can_read(doc_id) and all(
+                        webdoc_access.can_see_section(cfg, self.principal, sp) for sp in specs
+                    ):
+                        return True
+            return False
+
+        sec_fn = getattr(self.index, "section_asset_specs", None)
+        sec_refs = sec_fn(asset_path) if callable(sec_fn) else []
+        if sec_refs:
+            for doc_id, specs in sec_refs:
+                if self.gate.can_read(doc_id) and all(
+                    webdoc_access.can_see_section(cfg, self.principal, sp) for sp in specs
+                ):
+                    return True
+            return False
+
+        if dom_eff is not None and not webdoc_access.can_read(cfg, self.principal, dom_eff):
+            return False
+        if not self.principal.authenticated and not cfg.public_read:
+            if has_siblings:
+                return all_readable
+            return bool(dom_eff is not None and webdoc_access.can_read(cfg, self.principal, dom_eff))
         return all_readable
 
     def _res_url(self, s):
@@ -1843,6 +1995,7 @@ class DocHandler(BaseHTTPRequestHandler):
     def _site_json(self):
         cfg = self.config
         readable = self._readable_site()
+        guest_any = self._any_guest_readable()
         brand_pub = self._brand_public()
         if not readable:
             # F-06: On a private site before sign-in, expose ONLY the minimal policy
@@ -1858,11 +2011,15 @@ class DocHandler(BaseHTTPRequestHandler):
                 "projects": [],
                 "theme": cfg["theme"],
                 "plugins": [],
-                "auth": cfg["auth"].to_json(include_groups=False),
+                "auth": cfg["auth"].to_json(include_groups=False, guest_readable=guest_any),
                 "sources": [],
             })
         include_groups = self._readable_site()
         vis_groups = self._visible_group_names() if include_groups else None
+        vis_projects = [
+            p for p in (cfg.get("projects") or ())
+            if self._project_visible_to_caller(p)
+        ]
         self._json(200, {
             "readOnly": bool(cfg.get("readOnly", False)),
             "siteTitle": cfg["siteTitle"],
@@ -1872,10 +2029,10 @@ class DocHandler(BaseHTTPRequestHandler):
             "project": getattr(self, "project", {}).get("name"),
             "projects": [{"name": p["name"], "title": p["title"],
                           "description": p.get("description"), "defaultDoc": p.get("defaultDoc"),
-                          "sources": [s["name"] for s in p["sources"]]} for p in cfg.get("projects", [])],
+                          "sources": [s["name"] for s in p["sources"]]} for p in vis_projects],
             "theme": cfg["theme"],
             "plugins": cfg.get("plugins", []),
-            "auth": cfg["auth"].to_json(include_groups=include_groups, visible_groups=vis_groups),
+            "auth": cfg["auth"].to_json(include_groups=include_groups, visible_groups=vis_groups, guest_readable=guest_any),
             "sources": [
                 {"name": s["name"], "url": "/docs/" + s["name"] + "/",
                  "component": s["component"], "testResults": self._res_url(s)}
@@ -2142,6 +2299,7 @@ class DocHandler(BaseHTTPRequestHandler):
                 "ownerScope": owner_scope,
                 "isSeed": bool(g.get("isSeed")),
                 "protected": bool(g.get("protected")),
+                "readOnly": bool(g.get("readOnly")),
                 "editable": bool(editable and not self.config.get("readOnly")),
                 "deletable": bool(
                     editable and not g.get("protected")
@@ -2228,6 +2386,8 @@ class DocHandler(BaseHTTPRequestHandler):
                 "name": p["name"],
                 "title": p.get("title") or p["name"],
                 "description": p.get("description") or "",
+                "defaultDoc": p.get("defaultDoc") or "",
+                "dynamic": bool(p.get("dynamic")),
                 "sources": sources_out,
             }))
 
@@ -2242,12 +2402,14 @@ class DocHandler(BaseHTTPRequestHandler):
                 folder_policies.append(build_node(sc))
 
         vis_groups = self._visible_group_names()
+        proj_store = getattr(self, "projects", None)
         return self._json(200, {
             "projects": projects_out,
             "folderPolicies": folder_policies,
             "groups": [cfg.groups[k] for k in sorted(cfg.groups) if k in vis_groups],
             "users": self._admin_directory_users(),
             "isGlobalAdmin": is_global,
+            "canCreateProject": bool(is_global and not ro_global and proj_store is not None and proj_store.is_writable()),
             "adminDomains": [dict(s) for s in self.principal.domain_scopes],
             "readOnly": ro_global,
         })
@@ -2278,6 +2440,12 @@ class DocHandler(BaseHTTPRequestHandler):
                 return
             if hasattr(self, "_admin_domains_post"):
                 return self._admin_domains_post(path[len("/api/admin/domains/"):].strip("/"))
+            return self._json(403, {"error": "server is read-only"})
+        if path.startswith("/api/admin/projects/"):
+            if not self._guard_mutation():
+                return
+            if hasattr(self, "_admin_projects_post"):
+                return self._admin_projects_post(path[len("/api/admin/projects/"):].strip("/"))
             return self._json(403, {"error": "server is read-only"})
         if path.startswith("/api/trash/") and path.endswith("/restore"):
             src_name = path[len("/api/trash/"):-len("/restore")].strip("/")
@@ -2857,6 +3025,23 @@ class PooledHTTPServer(HTTPServer):
         super().server_close()
 
 
+def sync_dynamic_projects(cfg, handler_cls=DocHandler):
+    """Merge persisted dynamic projects into `cfg` and sync DomainStore + Index registry."""
+    proj_store = getattr(handler_cls, "projects", None)
+    with handler_cls.projects_lock:
+        static_projs = [dict(p, sources=[dict(s) for s in p.get("sources") or ()])
+                        for p in (cfg.get("staticProjects") or cfg.get("projects") or ())]
+        dyn_projs = proj_store.dynamic_projects() if proj_store is not None else []
+        merged = static_projs + dyn_projs
+        cfg["projects"] = merged
+        cfg["sources"] = [s for p in merged for s in p.get("sources") or ()]
+        cfg["legacy"] = bool(cfg.get("_config_legacy", cfg.get("legacy", False)) and len(merged) <= 1 and not dyn_projs)
+        dom_store = getattr(handler_cls, "domains", None)
+        if dom_store is not None:
+            dom_store.set_projects_cfg(merged)
+        return merged
+
+
 def setup_auth(cfg, host):
     """Attach account, session, OTP, TOTP, token, audit, and rate-limit stores."""
     auth = cfg["auth"]
@@ -2869,6 +3054,7 @@ def setup_auth(cfg, host):
     DocHandler.upload_limiter = webdoc_auth.RateLimiter(60, 300, 60)
     DocHandler.run_limiter = webdoc_auth.RateLimiter(15, 3600, 300)
     if not auth.enabled:
+        DocHandler.projects = None
         DocHandler.audit = webdoc_audit.NullAuditLogger()
         print("  auth: DISABLED - " + ("global read-only mode" if cfg.get("readOnly") else "anyone who can reach this server can read AND edit every document"))
         if host not in ("127.0.0.1", "localhost", "::1"):
@@ -2877,6 +3063,12 @@ def setup_auth(cfg, host):
     DocHandler.users = webdoc_auth.UserStore(auth.users_file, auth.pbkdf2_iterations, secret_key=auth.secret_key())
     DocHandler.groups = webdoc_auth.GroupStore(auth.groups_file, auth)
     auth.group_store = DocHandler.groups
+    static_projs = cfg.get("staticProjects") or cfg.get("projects") or ()
+    base_idx = cfg.get("baseIndexDir") or os.path.join(HERE, ".webdoc-index")
+    DocHandler.projects = webdoc_projects.ProjectStore(
+        auth.projects_file, cfg.get("projectsDir"), base_idx, static_projects=static_projs
+    )
+    sync_dynamic_projects(cfg, DocHandler)
     DocHandler.domains = webdoc_domains.DomainStore(auth.domains_file, cfg["projects"])
     DocHandler.sessions = webdoc_auth.SessionStore(
         idle_seconds=auth.session_idle_minutes * 60, absolute_seconds=auth.session_max_hours * 3600)
@@ -3040,7 +3232,7 @@ def main():
             if cur_dom_ver != last_dom_ver[0]:
                 last_dom_ver[0] = cur_dom_ver
                 dom_changed = True
-        for idx in DocHandler.indexes.values():
+        for idx in list(DocHandler.indexes.values()):
             try:
                 idx.reconcile()
                 if dom_changed:

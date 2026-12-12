@@ -34,7 +34,7 @@ export { setCrumbs, setToc, setFootLinks } from './stores/shell.svelte.js';
 // push an identity into the bundle, because there is only one identity and
 // auth.js owns it.
 export {
-  mountSignInWall, mountAccountButton, openAccountPanel, openAdminPanel,
+  mountSignInWall, mountAccountButton, openAccountPanel, openAdminPanel, mountAdminPage,
   mountRestrictedPage, mountRestrictedSection, mountGroupChip,
 } from './islands/auth.js';
 

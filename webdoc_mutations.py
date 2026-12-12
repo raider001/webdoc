@@ -431,6 +431,11 @@ class MutationHandler:
                     "aclChange": True,
                     "requiresGroups": sorted(cfg.acl_editor_groups()),
                 }
+            if webdoc_access.has_guest_write(new_meta.get("access")):
+                return 400, {
+                    "error": "The 'guest' group is strictly read-only and cannot be granted write access.",
+                    "aclChange": True,
+                }
             werr = self._check_doc_enclosing_domain(doc_id, webdoc_access.doc_access_from_meta(new_meta))
             if werr:
                 return 403, {"error": werr, "aclChange": True}
@@ -985,6 +990,8 @@ class MutationHandler:
         write_groups, err = clean_group_list(raw_access.get("write"), "write")
         if err:
             return None, err
+        if webdoc_auth.GUEST_GROUP in write_groups:
+            return None, "The 'guest' group is strictly read-only and cannot be granted write access."
         read_users, err = clean_user_list(raw_access.get("readUsers"), "readUsers")
         if err:
             return None, err
@@ -1438,6 +1445,114 @@ class MutationHandler:
             return self._json(200, {"ok": True, "key": skey, "admins": new_admins})
 
         return self._json(404, {"error": "unknown domain action"})
+
+    # -- Dynamic Project Administration (Global Admin only) ------------------
+    def _admin_projects_post(self, action):
+        if not (self.config["auth"].enabled and self.principal.admin):
+            return self._json(403, {"error": "global administrators only"})
+        proj_store = getattr(self, "projects", None)
+        if proj_store is None:
+            return self._json(503, {"error": "dynamic project management is unavailable"})
+        body = self._read_json(MAX_AUTH_BODY)
+        if body is None or not isinstance(body, dict):
+            return self._json(400, {"error": "invalid request"})
+
+        import serve as _serve
+        root_cfg = type(self).config
+        dom_store = getattr(self, "domains", None)
+
+        if action == "create":
+            name = str(body.get("name") or "").strip()
+            title = str(body.get("title") or "").strip()
+            desc = str(body.get("description") or "").strip()
+            src_name = str(body.get("sourceName") or "").strip()
+            comp = str(body.get("component") or "").strip()
+            proj, err = proj_store.create(
+                name, title, description=desc, source_name=src_name,
+                component=comp, created_by=self.principal.username,
+            )
+            if err:
+                status = 409 if "already exists" in err else 400
+                return self._json(status, {"error": err})
+            _serve.sync_dynamic_projects(root_cfg, handler_cls=type(self))
+            if dom_store is not None:
+                # Private by default (administrators only, hidden) until explicitly opened.
+                dom_store.set_access(
+                    {"type": "project", "project": proj["name"]},
+                    {"read": [], "hidden": True},
+                    updated_by=self.principal.username,
+                )
+            domain_provider = dom_store.domain_acl_for_project if dom_store else None
+            idx = webdoc_index.Index(
+                _serve.HERE, proj["sources"],
+                index_body=root_cfg.get("indexBody", False),
+                index_dir=proj["indexDir"],
+                propagate_via=root_cfg.get("propagateVia", ("next",)),
+                project_name=proj["name"],
+                domain_provider=domain_provider,
+            )
+            idx.reconcile()
+            with type(self).projects_lock:
+                if type(self).indexes is None:
+                    type(self).indexes = {}
+                type(self).indexes[proj["name"]] = idx
+            self._audit("admin.project.create", resource=proj["name"], outcome="allow",
+                        detail={"title": proj["title"], "source": proj["sources"][0]["name"]})
+            return self._json(201, {
+                "ok": True,
+                "project": {
+                    "name": proj["name"],
+                    "title": proj["title"],
+                    "description": proj.get("description") or "",
+                    "defaultDoc": proj.get("defaultDoc") or "",
+                    "sources": [s["name"] for s in proj["sources"]],
+                    "dynamic": True,
+                },
+            })
+
+        if action == "update":
+            name = str(body.get("name") or "").strip()
+            if not name:
+                return self._json(400, {"error": "project name is required"})
+            proj, err = proj_store.update(
+                name,
+                title=body.get("title") if "title" in body else None,
+                description=body.get("description") if "description" in body else None,
+                default_doc=body.get("defaultDoc") if "defaultDoc" in body else None,
+            )
+            if err:
+                status = 404 if "not found" in err.lower() else 400
+                return self._json(status, {"error": err})
+            _serve.sync_dynamic_projects(root_cfg, handler_cls=type(self))
+            self._audit("admin.project.update", resource=proj["name"], outcome="allow",
+                        detail={"title": proj["title"]})
+            return self._json(200, {"ok": True, "project": {
+                "name": proj["name"],
+                "title": proj["title"],
+                "description": proj.get("description") or "",
+                "defaultDoc": proj.get("defaultDoc") or "",
+                "sources": [s["name"] for s in proj["sources"]],
+                "dynamic": True,
+            }})
+
+        if action == "delete":
+            name = str(body.get("name") or "").strip()
+            confirm = str(body.get("confirmName") or "").strip()
+            if not name or confirm != name:
+                return self._json(400, {"error": "Type the exact project slug to confirm deletion."})
+            proj, err = proj_store.delete(name)
+            if err:
+                return self._json(404, {"error": err})
+            if dom_store is not None:
+                dom_store.remove_project_policies(proj["name"])
+            with type(self).projects_lock:
+                if isinstance(type(self).indexes, dict):
+                    type(self).indexes.pop(proj["name"], None)
+            _serve.sync_dynamic_projects(root_cfg, handler_cls=type(self))
+            self._audit("admin.project.delete", resource=proj["name"], outcome="allow")
+            return self._json(200, {"ok": True, "deleted": proj["name"]})
+
+        return self._json(404, {"error": "unknown project action"})
 
     # -- Scoped API / MCP Token Management -----------------------------------
     def _tokens_post(self):

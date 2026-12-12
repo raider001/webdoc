@@ -49,7 +49,7 @@ import json
 import re
 from bisect import bisect_right
 
-from webdoc_auth import normalize_groups, normalize_group, normalize_username
+from webdoc_auth import GUEST_GROUP, normalize_groups, normalize_group, normalize_username
 
 # ---- markers ---------------------------------------------------------------
 ACCESS_TOKEN_RE = re.compile(r'<!--\s*access\s+(start|end)\b\s*(\{.*?\})?\s*-->', re.I | re.S)
@@ -511,12 +511,13 @@ def visibility(cfg, principal, eff):
         return FULL
     read = eff.get("read")
     read_users = eff.get("readUsers")
-    # The sign-in wall comes FIRST. Without this an `anonymousGroups` entry would
-    # let a signed-out visitor through a group match on a RESTRICTED page while
-    # unrestricted pages still demanded a sign-in - exactly backwards.
-    if not principal.authenticated and not cfg.public_read:
-        return LOCKED
+    guest_allowed = bool(read and GUEST_GROUP in read)
+    # The sign-in wall comes FIRST unless the page explicitly grants public guest read.
+    if not principal.authenticated and not cfg.public_read and not guest_allowed:
+        return HIDDEN if eff.get("hidden") else LOCKED
     if read is None and read_users is None:
+        return FULL
+    if guest_allowed:
         return FULL
     if read and (principal.groups & frozenset(read)):
         return FULL
@@ -531,12 +532,15 @@ def can_read(cfg, principal, eff):
 
 def can_write(cfg, principal, eff):
     """Modification rights. Reading is a precondition: you can never edit a page
-    you are not allowed to see."""
+    you are not allowed to see. The built-in `guest` group is strictly read-only."""
     if not cfg.enabled:
         return True
     if principal.admin:
         return True
     if not principal.authenticated:
+        return False
+    # A signed-in user belonging ONLY to the read-only `guest` group may never write.
+    if principal.groups and principal.groups <= frozenset({GUEST_GROUP}):
         return False
     if not can_read(cfg, principal, eff):
         return False
@@ -549,11 +553,25 @@ def can_write(cfg, principal, eff):
         # named groups.
         if cfg.write_groups is None:
             return True
-        return bool(principal.groups & frozenset(cfg.write_groups))
-    if write and (principal.groups & frozenset(write)):
+        allowed_cfg_w = frozenset(cfg.write_groups) - {GUEST_GROUP}
+        return bool(principal.groups & allowed_cfg_w)
+    allowed_w = (frozenset(write) - {GUEST_GROUP}) if write else frozenset()
+    if allowed_w and (principal.groups & allowed_w):
         return True
     if write_users and normalize_username(principal.username) in write_users:
         return True
+    return False
+
+
+def has_guest_write(raw_access):
+    """True when a raw or normalised access spec attempts to grant `guest` write access."""
+    if not isinstance(raw_access, dict):
+        return False
+    w = raw_access.get("write")
+    if isinstance(w, str):
+        w = [w]
+    if isinstance(w, (list, tuple, set, frozenset)):
+        return GUEST_GROUP in normalize_groups(w)
     return False
 
 
@@ -590,6 +608,8 @@ def can_see_section(cfg, principal, spec):
     read = (spec or {}).get("read")
     read_users = (spec or {}).get("readUsers")
     if read is None and read_users is None:
+        return True
+    if read and GUEST_GROUP in read:
         return True
     if read and (principal.groups & frozenset(read)):
         return True

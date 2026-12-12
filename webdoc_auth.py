@@ -1236,6 +1236,7 @@ class GroupStore:
             self._maybe_reload()
             seeds = self.auth_cfg.seed_groups_map()
             protected = self.auth_cfg.protected_groups()
+            readonly = self.auth_cfg.readonly_groups()
             out = {}
             for key, spec in seeds.items():
                 if key in self._deleted_seeds and key not in protected:
@@ -1248,6 +1249,7 @@ class GroupStore:
                     "ownerScope": None,
                     "isSeed": True,
                     "protected": key in protected,
+                    "readOnly": key in readonly,
                 }
             for key, spec in self._overrides.items():
                 is_prot = key in protected
@@ -1259,6 +1261,7 @@ class GroupStore:
                     "ownerScope": None if is_prot else spec.get("ownerScope"),
                     "isSeed": key in seeds,
                     "protected": is_prot,
+                    "readOnly": key in readonly,
                 }
             return out
 
@@ -1417,7 +1420,8 @@ class Principal:
         }
 
 
-ANONYMOUS = Principal()
+GUEST_GROUP = "guest"
+ANONYMOUS = Principal(groups=(GUEST_GROUP,))
 
 
 class AuthConfig:
@@ -1448,13 +1452,14 @@ class AuthConfig:
         self.smtp = webdoc_mail.SmtpConfig(raw.get("smtp"), here, default_from_name=default_issuer)
 
         self.auth_key_env = str(raw.get("authKeyEnv") or "WEBDOC_AUTH_KEY").strip()
-        self.admin_groups = normalize_groups(raw.get("adminGroups") or ["admins"])
+        raw_admins = tuple(g for g in normalize_groups(raw.get("adminGroups") or ["admins"]) if g != GUEST_GROUP)
+        self.admin_groups = raw_admins or ("admins",)
         self.default_groups = normalize_groups(raw.get("defaultGroups") or [])
         self.anonymous_groups = normalize_groups(raw.get("anonymousGroups") or [])
         wg = raw.get("writeGroups", None)
-        self.write_groups = normalize_groups(wg) if isinstance(wg, list) else None
+        self.write_groups = tuple(g for g in normalize_groups(wg) if g != GUEST_GROUP) if isinstance(wg, list) else None
         ag = raw.get("aclGroups", None)
-        self.acl_groups = normalize_groups(ag) if isinstance(ag, list) else None
+        self.acl_groups = tuple(g for g in normalize_groups(ag) if g != GUEST_GROUP) if isinstance(ag, list) else None
 
         self._seed_groups = {}
         raw_groups = raw.get("groups")
@@ -1477,6 +1482,12 @@ class AuthConfig:
                     self._seed_groups[key] = {"name": key, "label": str(name).strip(), "description": "", "color": None}
         for key in list(self.admin_groups) + list(self.default_groups) + list(self.anonymous_groups):
             self._seed_groups.setdefault(key, {"name": key, "label": key, "description": "", "color": None})
+        self._seed_groups.setdefault(GUEST_GROUP, {
+            "name": GUEST_GROUP,
+            "label": "Guest (Public)",
+            "description": "Public read-only visitors (never granted write access)",
+            "color": "#06b6d4",
+        })
         self.group_store = None
 
         self.session_idle_minutes = _clamp_int(raw.get("sessionIdleMinutes", 60), 5, 60 * 24 * 30)
@@ -1499,6 +1510,8 @@ class AuthConfig:
         self.groups_file = os.path.abspath(os.path.join(here, groups_file))
         domains_file = raw.get("domainsFile") or os.path.join(self.auth_dir, "domains.json")
         self.domains_file = os.path.abspath(os.path.join(here, domains_file))
+        projects_file = raw.get("projectsFile") or os.path.join(self.auth_dir, "projects.json")
+        self.projects_file = os.path.abspath(os.path.join(here, projects_file))
         tokens_file = raw.get("tokensFile") or os.path.join(self.auth_dir, "tokens.json")
         self.tokens_file = os.path.abspath(os.path.join(here, tokens_file))
         audit_file = raw.get("auditFile") or os.path.join(self.auth_dir, "audit.jsonl")
@@ -1512,8 +1525,11 @@ class AuthConfig:
     def seed_groups_map(self):
         return dict(self._seed_groups)
 
+    def readonly_groups(self):
+        return frozenset({GUEST_GROUP})
+
     def protected_groups(self):
-        out = set(self.admin_groups) | set(self.default_groups) | set(self.anonymous_groups)
+        out = set(self.admin_groups) | set(self.default_groups) | set(self.anonymous_groups) | {GUEST_GROUP}
         if self.acl_groups is not None:
             out.update(self.acl_groups)
         if self.write_groups is not None:
@@ -1525,8 +1541,9 @@ class AuthConfig:
         if self.group_store is not None:
             return self.group_store.merged_map()
         protected = self.protected_groups()
+        readonly = self.readonly_groups()
         return {
-            k: {**v, "ownerScope": None, "isSeed": True, "protected": k in protected}
+            k: {**v, "ownerScope": None, "isSeed": True, "protected": k in protected, "readOnly": k in readonly}
             for k, v in self._seed_groups.items()
         }
 
@@ -1554,7 +1571,7 @@ class AuthConfig:
     def acl_editor_groups(self):
         return self.acl_groups if self.acl_groups is not None else self.admin_groups
 
-    def to_json(self, include_groups=True, visible_groups=None):
+    def to_json(self, include_groups=True, visible_groups=None, guest_readable=False):
         """What /site.json & /api/auth/me publish. Redacts internal groups when private+unauth."""
         groups_map = self.groups
         if not include_groups:
@@ -1562,12 +1579,14 @@ class AuthConfig:
         elif visible_groups is not None:
             allowed = set(visible_groups)
             pub_groups = [
-                {"name": g["name"], "label": g["label"], "description": g["description"], "color": g["color"]}
+                {"name": g["name"], "label": g["label"], "description": g["description"],
+                 "color": g["color"], "readOnly": bool(g.get("readOnly"))}
                 for k, g in sorted(groups_map.items()) if k in allowed
             ]
         else:
             pub_groups = [
-                {"name": g["name"], "label": g["label"], "description": g["description"], "color": g["color"]}
+                {"name": g["name"], "label": g["label"], "description": g["description"],
+                 "color": g["color"], "readOnly": bool(g.get("readOnly"))}
                 for _, g in sorted(groups_map.items())
             ]
         out = {
@@ -1575,11 +1594,13 @@ class AuthConfig:
             "allowRegistration": self.enabled and self.allow_registration,
             "requireApproval": self.require_approval,
             "publicRead": self.public_read,
+            "guestReadable": bool(guest_readable),
             "loginMode": self.login_mode,
             "totp": self.totp_policy,
             "passwordMinLength": self.password_min_length,
             "groups": pub_groups,
             "adminGroups": list(self.admin_groups) if include_groups else [],
+            "readonlyGroups": sorted(self.readonly_groups()) if include_groups else [],
         }
         return out
 
@@ -1616,7 +1637,8 @@ def make_principal(cfg, user_record, auth_method="session", token=None, domain_s
 
 
 def anonymous_principal(cfg):
-    return Principal(groups=cfg.anonymous_groups) if cfg.anonymous_groups else ANONYMOUS
+    groups = tuple(sorted(set(cfg.anonymous_groups) | {GUEST_GROUP}))
+    return Principal(groups=groups)
 
 
 # ---- cookies ---------------------------------------------------------------

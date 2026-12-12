@@ -138,10 +138,12 @@ export function openAdminPanel(opts?: {
   onNavigate?: (id: string) => void;
   onDocsChanged?: () => void;
   onAuthChanged?: () => void;
+  onProjectsChanged?: () => void;
+  onTabChange?: (tab: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash') => void;
 }): void {
   overlay(AdminPanel, close => ({
     onClose: close,
-    initialTab: (opts && opts.initialTab) || 'docs',
+    initialTab: (opts && opts.initialTab) || 'domains',
     onNavigate: (id: string) => {
       close();
       if (opts && opts.onNavigate) opts.onNavigate(id);
@@ -152,10 +154,58 @@ export function openAdminPanel(opts?: {
     onAuthChanged: () => {
       if (opts && opts.onAuthChanged) opts.onAuthChanged();
     },
+    onProjectsChanged: () => {
+      if (opts && opts.onProjectsChanged) opts.onProjectsChanged();
+    },
+    onTabChange: (t) => {
+      if (opts && opts.onTabChange) opts.onTabChange(t);
+    },
     onAddAccount: (onCreated: () => void) => {
       overlay(CreateUserDialog, closeCreate => ({ onClose: closeCreate, onCreated: onCreated }));
     },
   }));
+}
+
+/**
+ * Mount the dedicated full-page Admin Console inside `#content` (not a modal).
+ * CreateUserDialog still opens as a lightweight sibling dialog when requested.
+ */
+export function mountAdminPage(target: Element, opts: {
+  initialTab?: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash';
+  onClose: () => void;
+  onNavigate?: (id: string) => void;
+  onDocsChanged?: () => void;
+  onAuthChanged?: () => void;
+  onProjectsChanged?: () => void;
+  onTabChange?: (tab: 'domains' | 'docs' | 'groups' | 'accounts' | 'trash') => void;
+}): { destroy: () => void } {
+  startAuthSync();
+  const instance = mount(AdminPanel, {
+    target,
+    props: {
+      onClose: opts.onClose,
+      initialTab: opts.initialTab || 'domains',
+      onNavigate: (id: string) => {
+        if (opts.onNavigate) opts.onNavigate(id);
+      },
+      onDocsChanged: () => {
+        if (opts.onDocsChanged) opts.onDocsChanged();
+      },
+      onAuthChanged: () => {
+        if (opts.onAuthChanged) opts.onAuthChanged();
+      },
+      onProjectsChanged: () => {
+        if (opts.onProjectsChanged) opts.onProjectsChanged();
+      },
+      onTabChange: (t) => {
+        if (opts.onTabChange) opts.onTabChange(t);
+      },
+      onAddAccount: (onCreated: () => void) => {
+        overlay(CreateUserDialog, closeCreate => ({ onClose: closeCreate, onCreated: onCreated }));
+      },
+    },
+  });
+  return { destroy: () => { unmount(instance); } };
 }
 
 /**

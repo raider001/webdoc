@@ -1,8 +1,8 @@
 <!--
-  Unified Admin Console modal:
-    - Projects & Domains (Project / Source / Folder ACLs + Domain Admin delegation)
+  Dedicated full-page Admin Console view (#/admin/<tab>):
+    - Projects & Domains (Create/manage projects, Project / Source / Folder ACLs + Domain Admin delegation)
     - Documents & Permissions (Browse docs across projects, edit ACLs, create/delete docs)
-    - Groups (Dynamic group CRUD, hex color swatches, member assignment)
+    - Groups (Dynamic group CRUD, hex color swatches, member assignment, built-in read-only guest)
     - Accounts (Global Admin only: create/disable/reset/delete users & assign groups)
     - Trash (Restore soft-deleted documents within admin scope)
 -->
@@ -17,7 +17,6 @@
   } from '/js/auth.js';
   import { uniqueBy } from '/js/lists.js';
   import { authView } from './stores/auth.svelte.js';
-  import Modal from './Modal.svelte';
   import AdminDomainsTab from './AdminDomainsTab.svelte';
   import AdminDocsTab from './AdminDocsTab.svelte';
   import AdminGroupsTab from './AdminGroupsTab.svelte';
@@ -32,15 +31,19 @@
     onNavigate?: (id: string) => void;
     onDocsChanged?: () => void;
     onAuthChanged?: () => void;
+    onProjectsChanged?: () => void;
+    onTabChange?: (tab: AdminTab) => void;
   };
 
   let {
     onClose,
     onAddAccount,
-    initialTab = 'docs',
+    initialTab = 'domains',
     onNavigate,
     onDocsChanged,
     onAuthChanged,
+    onProjectsChanged,
+    onTabChange,
   }: Props = $props();
 
   const isGlobalAdmin = $derived(!!authView.user?.admin);
@@ -48,13 +51,18 @@
   const adminDomains = $derived(authView.user?.adminDomains || []);
 
   let tab: AdminTab = $state(
-    untrack(() => (initialTab === 'accounts' && !authView.user?.admin ? 'docs' : initialTab))
+    untrack(() => (initialTab === 'accounts' && !authView.user?.admin ? 'domains' : initialTab))
   );
   let selectedProject = $state('');
 
+  function selectTab(next: AdminTab): void {
+    tab = next;
+    onTabChange?.(next);
+  }
+
   $effect(() => {
     if (!isGlobalAdmin && tab === 'accounts') {
-      tab = 'docs';
+      tab = 'domains';
     }
   });
 
@@ -195,6 +203,17 @@
     onDocsChanged?.();
   }
 
+  async function handleProjectsChanged(): Promise<void> {
+    await loadDomains();
+    if (domainsData && selectedProject && !domainsData.projects.some(p => p.name === selectedProject)) {
+      selectedProject = domainsData.projects[0]?.name || '';
+    }
+    await Promise.all([loadDocs(), loadGroups()]);
+    onProjectsChanged?.();
+    onAuthChanged?.();
+    onDocsChanged?.();
+  }
+
   async function handleDocsChanged(): Promise<void> {
     await Promise.all([loadDocs(), loadDomains()]);
     if (tab === 'trash' && trashSource) await loadTrash(trashSource);
@@ -299,46 +318,60 @@
   }
 </script>
 
-<Modal {onClose} wide title="Admin Console">
-  {#snippet body()}
-    {#if isGlobalAdmin || isDomainAdmin}
-      <div class="admin-header-bar">
+<section class="admin-page" aria-label="Admin Console">
+  <header class="admin-page-head">
+    <div class="admin-page-title-block">
+      <div class="admin-page-title-row">
+        <h1 class="admin-page-title">Admin Console</h1>
         {#if isGlobalAdmin}
           <span class="auth-badge is-ok">Global Admin</span>
-          <span class="auth-muted">Full workspace, user account, group, and domain control</span>
-        {:else}
+        {:else if isDomainAdmin}
           <span class="auth-badge is-warn">Domain Admin</span>
-          <div class="admin-header-scopes">
-            {#each adminDomains.slice(0, 4) as sc (sc.type + ':' + sc.project + ':' + (sc.source || '') + ':' + (sc.path || ''))}
-              <span class="admin-scope-pill">{formatDomainScope(sc)}</span>
-            {/each}
-            {#if adminDomains.length > 4}
-              <span class="auth-muted">+{adminDomains.length - 4} more</span>
-            {/if}
-          </div>
         {/if}
       </div>
-    {/if}
+      {#if isGlobalAdmin}
+        <p class="auth-muted admin-page-sub">Manage projects, public guest access, domain permissions, documents, groups, and user accounts.</p>
+      {:else if isDomainAdmin}
+        <div class="admin-header-scopes">
+          {#each adminDomains.slice(0, 6) as sc (sc.type + ':' + sc.project + ':' + (sc.source || '') + ':' + (sc.path || ''))}
+            <span class="admin-scope-pill">{formatDomainScope(sc)}</span>
+          {/each}
+          {#if adminDomains.length > 6}
+            <span class="auth-muted">+{adminDomains.length - 6} more</span>
+          {/if}
+        </div>
+      {/if}
+    </div>
+    <div class="admin-page-head-actions">
+      <button type="button" class="btn btn-sm" onclick={onClose}>← Back to docs</button>
+    </div>
+  </header>
 
-    <div class="admin-tabs" role="tablist" aria-label="Admin Console sections">
+  <div class="admin-page-shell">
+    <div class="admin-sidebar" role="tablist" aria-label="Admin Console sections">
       <button
         type="button"
         role="tab"
         aria-selected={tab === 'domains'}
-        class="admin-tab"
+        class="admin-nav-btn"
         class:is-active={tab === 'domains'}
-        onclick={() => { tab = 'domains'; }}
-      >Projects &amp; Domains</button>
+        onclick={() => selectTab('domains')}
+      >
+        <span>Projects &amp; Domains</span>
+        {#if domainsData}
+          <span class="admin-tab-count">{domainsData.projects.length}</span>
+        {/if}
+      </button>
 
       <button
         type="button"
         role="tab"
         aria-selected={tab === 'docs'}
-        class="admin-tab"
+        class="admin-nav-btn"
         class:is-active={tab === 'docs'}
-        onclick={() => { tab = 'docs'; }}
+        onclick={() => selectTab('docs')}
       >
-        Documents &amp; Permissions
+        <span>Documents &amp; Permissions</span>
         {#if docsData}
           <span class="admin-tab-count">{docsData.docs.length}</span>
         {/if}
@@ -348,11 +381,11 @@
         type="button"
         role="tab"
         aria-selected={tab === 'groups'}
-        class="admin-tab"
+        class="admin-nav-btn"
         class:is-active={tab === 'groups'}
-        onclick={() => { tab = 'groups'; }}
+        onclick={() => selectTab('groups')}
       >
-        Groups
+        <span>Groups</span>
         {#if groupsData}
           <span class="admin-tab-count">{groupsData.groups.length}</span>
         {/if}
@@ -363,11 +396,11 @@
           type="button"
           role="tab"
           aria-selected={tab === 'accounts'}
-          class="admin-tab"
+          class="admin-nav-btn"
           class:is-active={tab === 'accounts'}
-          onclick={() => { tab = 'accounts'; }}
+          onclick={() => selectTab('accounts')}
         >
-          Accounts
+          <span>Accounts</span>
           {#if usersData}
             <span class="admin-tab-count">{usersData.users.length}</span>
           {/if}
@@ -378,20 +411,24 @@
         type="button"
         role="tab"
         aria-selected={tab === 'trash'}
-        class="admin-tab"
+        class="admin-nav-btn"
         class:is-active={tab === 'trash'}
-        onclick={() => { tab = 'trash'; }}
-      >Trash</button>
+        onclick={() => selectTab('trash')}
+      >
+        <span>Trash</span>
+      </button>
     </div>
 
-    {#if tab === 'domains'}
-      <AdminDomainsTab
-        data={domainsData}
-        failed={domainsFailed}
-        onChanged={handleDomainsChanged}
-      />
+    <div class="admin-main" role="tabpanel">
+      {#if tab === 'domains'}
+        <AdminDomainsTab
+          data={domainsData}
+          failed={domainsFailed}
+          onChanged={handleDomainsChanged}
+          onProjectsChanged={handleProjectsChanged}
+        />
 
-    {:else if tab === 'docs'}
+      {:else if tab === 'docs'}
       <AdminDocsTab
         data={docsData}
         {domainsData}
@@ -538,9 +575,6 @@
         {/if}
       </div>
     {/if}
-  {/snippet}
-
-  {#snippet bar()}
-    <button type="button" class="btn btn-sm" onclick={onClose}>Close</button>
-  {/snippet}
-</Modal>
+    </div>
+  </div>
+</section>

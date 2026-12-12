@@ -28,7 +28,7 @@ from fnmatch import fnmatchcase
 
 import webdoc_access
 
-SCHEMA_VERSION = 13  # rebuild once: add domain_from_json for domain-inherited ACLs
+SCHEMA_VERSION = 14  # rebuild once: add doc_section_asset for restricted-section asset guarding
 
 # ---- extraction regexes (ported from the client) ---------------------------
 META_RE = re.compile(r'^﻿?\s*<!--\s*meta\b(?!\s+(?:start|end)\b)(.*?)-->\s*', re.I | re.S)
@@ -431,6 +431,40 @@ def _row_spec(raw):
             'inherit': bool(raw.get('inherit', True)), 'label': '', 'malformed': False}
 
 
+def _extract_section_links(body):
+    """Extract non-scheme links appearing inside <!--access start--> regions, paired with
+    their enclosing section ACL specs so assets linked only from restricted sections cannot
+    leak via a public folder fallback."""
+    out = []
+
+    def walk(chunk, stack):
+        regions = webdoc_access.parse_section_regions(chunk)
+        for r in regions:
+            spec_row = _spec_row(r['spec'])
+            next_stack = stack + [spec_row]
+            inner = chunk[r['inner_start']:r['inner_end']]
+            nested = webdoc_access.parse_section_regions(inner)
+            if nested:
+                parts = []
+                pos = 0
+                for nr in nested:
+                    parts.append(inner[pos:nr['start']])
+                    pos = nr['end']
+                parts.append(inner[pos:])
+                own_text = ''.join(parts)
+            else:
+                own_text = inner
+            for raw, is_scheme in extract_links(own_text):
+                if not is_scheme:
+                    out.append((raw, next_stack))
+            if nested:
+                walk(inner, next_stack)
+
+    _hdr, body_only = webdoc_access.split_header(str(body))
+    walk(body_only, [])
+    return out
+
+
 def parse_document(doc_id, component, text):
     meta, body, header_ok = split_meta_ex(text)
     title = (meta.get('title') if isinstance(meta, dict) else None) or fallback_title(doc_id)
@@ -459,6 +493,7 @@ def parse_document(doc_id, component, text):
         'next': meta.get('next') or [] if isinstance(meta, dict) else [],
         'headings': extract_headings(public_body),
         'links': extract_links(public_body),
+        'section_links': _extract_section_links(body),
         'requirements': reqs, 'tests': tests, 'body': public_body,
         'access': doc_acl,
         'access_groups': webdoc_access.groups_mentioned(meta, body),
@@ -533,6 +568,7 @@ class Index:
                 DROP TABLE IF EXISTS doc_link_edge; DROP TABLE IF EXISTS doc_fts;
                 DROP TABLE IF EXISTS doc_access; DROP TABLE IF EXISTS doc_access_eff;
                 DROP TABLE IF EXISTS doc_asset;
+                DROP TABLE IF EXISTS section_page_link; DROP TABLE IF EXISTS doc_section_asset;
             """)
             c.executescript("""
                 CREATE TABLE schema_meta(k TEXT PRIMARY KEY, v TEXT);
@@ -585,6 +621,10 @@ class Index:
                 -- that use it are the only honest signal of who it belongs to.
                 CREATE TABLE doc_asset(path_lc TEXT, doc_id TEXT);
                 CREATE INDEX doc_asset_path ON doc_asset(path_lc);
+                CREATE TABLE section_page_link(from_id TEXT, raw TEXT, specs_json TEXT);
+                CREATE INDEX section_page_link_from ON section_page_link(from_id);
+                CREATE TABLE doc_section_asset(path_lc TEXT, doc_id TEXT, specs_json TEXT);
+                CREATE INDEX doc_section_asset_path ON doc_section_asset(path_lc);
             """)
             c.execute("INSERT INTO schema_meta(k,v) VALUES('version',?)", (str(SCHEMA_VERSION),))
             c.execute("INSERT INTO schema_meta(k,v) VALUES('config_hash',?)", (self._config_hash(),))
@@ -602,7 +642,7 @@ class Index:
     # Write an ALREADY-parsed doc (parsing is done off-thread during a bulk build).
     def _write_parsed(self, c, doc_id, source, rel, component, p, mtime_ns, size):
         # clear existing child rows for this doc
-        for tbl, col in (('heading', 'doc_id'), ('page_link', 'from_id'), ('meta_edge', 'from_id')):
+        for tbl, col in (('heading', 'doc_id'), ('page_link', 'from_id'), ('section_page_link', 'from_id'), ('meta_edge', 'from_id')):
             c.execute('DELETE FROM %s WHERE %s=?' % (tbl, col), (doc_id,))
         old_reqs = [r['id'] for r in c.execute('SELECT id FROM requirement WHERE doc_id=?', (doc_id,))]
         old_tests = [r['id'] for r in c.execute('SELECT id FROM test WHERE doc_id=?', (doc_id,))]
@@ -652,6 +692,10 @@ class Index:
         if p['links']:
             c.executemany('INSERT INTO page_link(from_id,raw,is_scheme,ord) VALUES(?,?,?,?)',
                           [(doc_id, raw, 1 if is_scheme else 0, i) for i, (raw, is_scheme) in enumerate(p['links'])])
+        sec_links = p.get('section_links') or []
+        if sec_links:
+            c.executemany('INSERT INTO section_page_link(from_id,raw,specs_json) VALUES(?,?,?)',
+                          [(doc_id, raw, json.dumps(specs, separators=(',', ':'))) for raw, specs in sec_links])
         edges = [(doc_id, 'assumes', str(a), i) for i, a in enumerate(p['assumes'])] \
             + [(doc_id, 'next', str(n), i) for i, n in enumerate(p['next'])]
         if edges:
@@ -677,6 +721,7 @@ class Index:
         c.execute('DELETE FROM req_verified_by')
         c.execute('DELETE FROM doc_link_edge')
         c.execute('DELETE FROM doc_asset')
+        c.execute('DELETE FROM doc_section_asset')
         ids = set()
         ids_lc = {}
         for r in c.execute('SELECT id, id_lc FROM doc'):
@@ -728,6 +773,19 @@ class Index:
                         if path:
                             c.execute('INSERT INTO doc_asset(path_lc,doc_id) VALUES(?,?)',
                                       (path.lower(), r['from_id']))
+        for r in c.execute('SELECT from_id, raw, specs_json FROM section_page_link'):
+            raw = r['raw']
+            hi = raw.find('#')
+            clean = (raw[:hi] if hi >= 0 else raw)
+            clean_doc = re.sub(r'/+$', '', re.sub(r'\.md$', '', clean, flags=re.I))
+            if resolve_doc_id(clean_doc, r['from_id'], ids, ids_lc):
+                continue
+            ref = clean
+            if ref and (not ref.startswith('/') or ref.startswith('/docs/')):
+                path = ref[len('/docs/'):] if ref.startswith('/docs/') else join_doc_path(r['from_id'], ref)
+                if path:
+                    c.execute('INSERT INTO doc_section_asset(path_lc,doc_id,specs_json) VALUES(?,?,?)',
+                              (path.lower(), r['from_id'], r['specs_json']))
         self._recompute_access(c, ids)
 
     # -- effective access: propagate declared ACLs down the `next` graph --
@@ -887,6 +945,7 @@ class Index:
         for tid in [r['id'] for r in c.execute('SELECT id FROM test WHERE doc_id=?', (doc_id,))]:
             c.execute('DELETE FROM test_verifies WHERE test_id=?', (tid,))
         for tbl, col in (('doc', 'id'), ('heading', 'doc_id'), ('page_link', 'from_id'),
+                         ('section_page_link', 'from_id'),
                          ('meta_edge', 'from_id'), ('requirement', 'doc_id'), ('test', 'doc_id'),
                          ('doc_access', 'doc_id'), ('doc_access_eff', 'doc_id')):
             c.execute('DELETE FROM %s WHERE %s=?' % (tbl, col), (doc_id,))
@@ -1066,6 +1125,29 @@ class Index:
         c = self._conn()
         return [r['doc_id'] for r in
                 c.execute('SELECT DISTINCT doc_id FROM doc_asset WHERE path_lc=?', (str(path).lower(),))]
+
+    def section_asset_specs(self, path):
+        """Every (doc_id, [spec, ...]) where `path` is referenced inside a restricted
+        <!--access start--> section."""
+        c = self._conn()
+        out = []
+        for r in c.execute('SELECT doc_id, specs_json FROM doc_section_asset WHERE path_lc=?', (str(path).lower(),)):
+            try:
+                raw_list = json.loads(r['specs_json'] or '[]')
+            except ValueError:
+                raw_list = [None]
+            specs = [_row_spec(sp) if sp else webdoc_access.malformed_access() for sp in raw_list]
+            out.append((r['doc_id'], specs))
+        return out
+
+    def has_guest_readable_doc(self):
+        """True when at least one indexed document grants `guest` read access."""
+        from webdoc_auth import GUEST_GROUP
+        for eff in self.access_map().values():
+            r = eff.get('read')
+            if r and GUEST_GROUP in r:
+                return True
+        return False
 
     def docs_in_folder(self, prefix):
         """Document ids directly inside one folder (no deeper). Used to decide

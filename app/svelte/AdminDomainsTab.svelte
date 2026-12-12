@@ -7,9 +7,10 @@
 <script lang="ts">
   import {
     updateDomainAccess, updateDomainAdmins,
+    createAdminProject, updateAdminProject, deleteAdminProject,
   } from '/js/auth.js';
   import type {
-    AdminDomainsResponse, AdminDomainPolicy, AdminDomainSourceNode,
+    AdminDomainsResponse, AdminDomainPolicy, AdminDomainSourceNode, AdminDomainProjectNode,
     DomainScope, DeclaredAccess,
   } from '/js/auth.js';
   import { uniqueBy } from '/js/lists.js';
@@ -20,9 +21,10 @@
     data: AdminDomainsResponse | null;
     failed?: boolean;
     onChanged: () => Promise<void> | void;
+    onProjectsChanged?: () => Promise<void> | void;
   };
 
-  let { data, failed = false, onChanged }: Props = $props();
+  let { data, failed = false, onChanged, onProjectsChanged }: Props = $props();
   const uid = $props.id();
 
   let filterQuery = $state('');
@@ -35,10 +37,151 @@
   let draftAdmins: string[] = $state([]);
   let adminUserFilter = $state('');
 
+  // Create project form state (Global Admin only)
+  let showNewProject = $state(false);
+  let newProjTitle = $state('');
+  let newProjSlug = $state('');
+  let newProjSlugTouched = $state(false);
+  let newProjComponent = $state('');
+  let newProjCompTouched = $state(false);
+  let newProjDesc = $state('');
+
+  // Edit / delete dynamic project state
+  let editingProjName: string | null = $state(null);
+  let editProjTitle = $state('');
+  let editProjDesc = $state('');
+  let deletingProjName: string | null = $state(null);
+  let deleteConfirmText = $state('');
+
   // New folder domain form
   let showNewFolder = $state(false);
   let newFolderSource = $state('');
   let newFolderPath = $state('');
+
+  function slugify(text: string): string {
+    return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  }
+
+  function deriveComp(slug: string): string {
+    return slug.replace(/[^a-zA-Z0-9]+/g, '').toUpperCase().slice(0, 8) || 'DOC';
+  }
+
+  function onNewProjTitleInput(val: string): void {
+    newProjTitle = val;
+    if (!newProjSlugTouched) {
+      newProjSlug = slugify(val);
+      if (!newProjCompTouched) newProjComponent = deriveComp(newProjSlug);
+    }
+  }
+
+  function resetNewProject(): void {
+    newProjTitle = '';
+    newProjSlug = '';
+    newProjSlugTouched = false;
+    newProjComponent = '';
+    newProjCompTouched = false;
+    newProjDesc = '';
+  }
+
+  async function submitCreateProject(ev: SubmitEvent): Promise<void> {
+    ev.preventDefault();
+    if (saving) return;
+    const title = newProjTitle.trim();
+    const name = (newProjSlug.trim() || slugify(title));
+    if (!title || !name) {
+      msgKind = 'is-error';
+      msg = 'Enter a project title and valid slug (letters, numbers, hyphens or underscores).';
+      return;
+    }
+    saving = true;
+    msg = '';
+    const r = await createAdminProject({
+      name,
+      title,
+      description: newProjDesc.trim(),
+      component: newProjComponent.trim() || undefined,
+    });
+    saving = false;
+    if (!r.ok) {
+      msgKind = 'is-error';
+      msg = r.error || 'Could not create project.';
+      return;
+    }
+    msgKind = 'is-ok';
+    msg = 'Created private project "' + title + '" (' + name + '). Use Permissions below to grant group or guest read access.';
+    resetNewProject();
+    showNewProject = false;
+    if (onProjectsChanged) await onProjectsChanged();
+    else await onChanged();
+  }
+
+  function openEditProject(proj: AdminDomainProjectNode): void {
+    editingPermKey = null;
+    editingAdminsKey = null;
+    deletingProjName = null;
+    if (editingProjName === proj.name) {
+      editingProjName = null;
+      return;
+    }
+    editingProjName = proj.name;
+    editProjTitle = proj.title;
+    editProjDesc = proj.description || '';
+  }
+
+  async function submitEditProject(ev: SubmitEvent, name: string): Promise<void> {
+    ev.preventDefault();
+    if (saving) return;
+    saving = true;
+    msg = '';
+    const r = await updateAdminProject({
+      name,
+      title: editProjTitle.trim(),
+      description: editProjDesc.trim(),
+    });
+    saving = false;
+    if (!r.ok) {
+      msgKind = 'is-error';
+      msg = r.error || 'Could not update project.';
+      return;
+    }
+    msgKind = 'is-ok';
+    msg = 'Updated project "' + name + '".';
+    editingProjName = null;
+    if (onProjectsChanged) await onProjectsChanged();
+    else await onChanged();
+  }
+
+  function openDeleteProject(proj: AdminDomainProjectNode): void {
+    editingPermKey = null;
+    editingAdminsKey = null;
+    editingProjName = null;
+    deletingProjName = deletingProjName === proj.name ? null : proj.name;
+    deleteConfirmText = '';
+  }
+
+  async function confirmDeleteProject(name: string): Promise<void> {
+    if (saving) return;
+    saving = true;
+    msg = '';
+    const r = await deleteAdminProject(name, deleteConfirmText.trim());
+    saving = false;
+    if (!r.ok) {
+      msgKind = 'is-error';
+      msg = r.error || 'Could not delete project.';
+      return;
+    }
+    msgKind = 'is-ok';
+    msg = 'Archived and removed project "' + name + '".';
+    deletingProjName = null;
+    deleteConfirmText = '';
+    if (onProjectsChanged) await onProjectsChanged();
+    else await onChanged();
+  }
+
+  function openProjectUrl(proj: AdminDomainProjectNode): void {
+    const target = '/?project=' + encodeURIComponent(proj.name) + (proj.defaultDoc ? '#/' + proj.defaultDoc : '');
+    window.location.assign(target);
+  }
 
   const allSources = $derived.by(() => {
     if (!data) return [] as { project: string; source: AdminDomainSourceNode }[];
@@ -239,14 +382,80 @@
       aria-label="Filter domains"
       bind:value={filterQuery}
     />
-    {#if data && !data.readOnly && allSources.length}
+    {#if data?.canCreateProject}
       <button
         type="button"
         class="btn btn-primary btn-sm"
-        onclick={() => { showNewFolder = !showNewFolder; }}
-      >{showNewFolder ? 'Close form' : '+ Add folder domain'}</button>
+        onclick={() => { showNewProject = !showNewProject; if (showNewProject) showNewFolder = false; }}
+      >{showNewProject ? 'Close form' : '+ New project'}</button>
+    {/if}
+    {#if data && !data.readOnly && allSources.length}
+      <button
+        type="button"
+        class="btn btn-sm"
+        onclick={() => { showNewFolder = !showNewFolder; if (showNewFolder) showNewProject = false; }}
+      >{showNewFolder ? 'Close folder form' : '+ Add folder domain'}</button>
     {/if}
   </div>
+
+  {#if showNewProject && data?.canCreateProject}
+    <form class="admin-create-card" onsubmit={submitCreateProject}>
+      <p class="auth-label">Create a new project</p>
+      <p class="auth-hint">
+        New projects start <strong>private (administrators only, hidden)</strong> with a starter overview page.
+        Grant groups or <code>guest</code> (public read-only) access in the project&rsquo;s Permissions panel once ready.
+      </p>
+      <div class="admin-create-grid">
+        <div class="modal-field">
+          <label for="{uid}-proj-title">Project title</label>
+          <input
+            type="text"
+            id="{uid}-proj-title"
+            placeholder="Public Guides"
+            required
+            value={newProjTitle}
+            oninput={ev => onNewProjTitleInput(ev.currentTarget.value)}
+          />
+        </div>
+        <div class="modal-field">
+          <label for="{uid}-proj-slug">Project slug (URL &amp; source id)</label>
+          <input
+            type="text"
+            id="{uid}-proj-slug"
+            placeholder="public-guides"
+            required
+            value={newProjSlug}
+            oninput={ev => { newProjSlugTouched = true; newProjSlug = ev.currentTarget.value; if (!newProjCompTouched) newProjComponent = deriveComp(newProjSlug); }}
+          />
+        </div>
+        <div class="modal-field">
+          <label for="{uid}-proj-comp">Requirement prefix</label>
+          <input
+            type="text"
+            id="{uid}-proj-comp"
+            placeholder="PUB"
+            value={newProjComponent}
+            oninput={ev => { newProjCompTouched = true; newProjComponent = ev.currentTarget.value.toUpperCase(); }}
+          />
+        </div>
+      </div>
+      <div class="modal-field">
+        <label for="{uid}-proj-desc">Description (optional)</label>
+        <input
+          type="text"
+          id="{uid}-proj-desc"
+          placeholder="Short summary shown on the project switcher…"
+          bind:value={newProjDesc}
+        />
+      </div>
+      <div class="auth-actions">
+        <button type="button" class="btn btn-sm" onclick={() => { showNewProject = false; resetNewProject(); }}>Cancel</button>
+        <button type="submit" class="btn btn-primary btn-sm" disabled={saving}>
+          {saving ? 'Creating…' : 'Create project'}
+        </button>
+      </div>
+    </form>
+  {/if}
 
   {#if showNewFolder && data}
     <div class="admin-create-card">
@@ -305,11 +514,22 @@
               <span class="admin-scope-pill">Project</span>
               <strong>{proj.title}</strong>
               <code class="admin-doc-id">{proj.name}</code>
+              {#if proj.dynamic}
+                <span class="auth-badge">Managed</span>
+              {:else}
+                <span class="auth-badge">Config</span>
+              {/if}
               {#each proj.admins as adm (adm)}
                 <span class="admin-user-chip is-admin-chip">@{adm}</span>
               {/each}
             </div>
             <div class="admin-doc-actions">
+              <button type="button" class="btn btn-sm" onclick={() => openProjectUrl(proj)}>Open ↗</button>
+              {#if proj.dynamic && data.isGlobalAdmin && !data.readOnly}
+                <button type="button" class="btn btn-sm" onclick={() => openEditProject(proj)}>
+                  {editingProjName === proj.name ? 'Close' : 'Edit'}
+                </button>
+              {/if}
               {#if proj.canEditAccess}
                 <button type="button" class="btn btn-sm" onclick={() => openPerm(proj.key)}>
                   {editingPermKey === proj.key ? 'Close' : 'Permissions'}
@@ -320,10 +540,62 @@
                   {editingAdminsKey === proj.key ? 'Close' : 'Domain Admins'}
                 </button>
               {/if}
+              {#if proj.dynamic && data.isGlobalAdmin && !data.readOnly}
+                <button type="button" class="btn btn-danger btn-sm" onclick={() => openDeleteProject(proj)}>Delete</button>
+              {/if}
             </div>
           </div>
 
+          {#if proj.description}
+            <p class="auth-muted admin-proj-desc">{proj.description}</p>
+          {/if}
+
           <AccessBadges effective={proj.effective} emptyLabel="Open to all signed-in users" />
+
+          {#if editingProjName === proj.name}
+            <form class="admin-perm-editor" onsubmit={ev => submitEditProject(ev, proj.name)}>
+              <p class="auth-label">Edit project details</p>
+              <div class="admin-create-grid">
+                <div class="modal-field">
+                  <label for="{uid}-ept-{proj.name}">Title</label>
+                  <input type="text" id="{uid}-ept-{proj.name}" required bind:value={editProjTitle} />
+                </div>
+                <div class="modal-field">
+                  <label for="{uid}-epd-{proj.name}">Description</label>
+                  <input type="text" id="{uid}-epd-{proj.name}" bind:value={editProjDesc} />
+                </div>
+              </div>
+              <div class="auth-actions">
+                <button type="button" class="btn btn-sm" onclick={() => { editingProjName = null; }}>Cancel</button>
+                <button type="submit" class="btn btn-primary btn-sm" disabled={saving}>
+                  {saving ? 'Saving…' : 'Save project'}
+                </button>
+              </div>
+            </form>
+          {/if}
+
+          {#if deletingProjName === proj.name}
+            <div class="admin-perm-editor">
+              <p class="auth-label">Archive &amp; remove project <code>{proj.name}</code></p>
+              <p class="auth-hint">Files are moved into <code>.webdoc-deleted-projects</code> on disk and its domain policies are cleared. Type <code>{proj.name}</code> to confirm.</p>
+              <div class="admin-toolbar">
+                <input
+                  type="text"
+                  class="admin-search admin-search-compact"
+                  placeholder={proj.name}
+                  aria-label="Confirm project slug"
+                  bind:value={deleteConfirmText}
+                />
+                <button type="button" class="btn btn-sm" onclick={() => { deletingProjName = null; }}>Cancel</button>
+                <button
+                  type="button"
+                  class="btn btn-danger btn-sm"
+                  disabled={saving || deleteConfirmText.trim() !== proj.name}
+                  onclick={() => confirmDeleteProject(proj.name)}
+                >{saving ? 'Removing…' : 'Confirm delete'}</button>
+              </div>
+            </div>
+          {/if}
 
           {#if editingPermKey === proj.key}
             <AccessEditor

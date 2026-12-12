@@ -70,6 +70,9 @@ const { mockAuthState, listeners, mocks } = vi.hoisted(() => {
     listAdminDomains: vi.fn(),
     updateDomainAccess: vi.fn(),
     updateDomainAdmins: vi.fn(),
+    createAdminProject: vi.fn(),
+    updateAdminProject: vi.fn(),
+    deleteAdminProject: vi.fn(),
     listTrash: vi.fn(),
     restoreTrash: vi.fn(),
   };
@@ -178,6 +181,22 @@ function seedResponses(opts: { isGlobalAdmin?: boolean; xss?: boolean } = {}) {
       docCount: 0,
       domainCount: 0,
     },
+    {
+      name: 'guest',
+      label: 'Guest (Public)',
+      description: 'Public read-only visitors',
+      color: '#06b6d4',
+      ownerScope: null,
+      isSeed: true,
+      protected: true,
+      readOnly: true,
+      editable: isGlobal,
+      deletable: false,
+      members: [],
+      memberCount: 0,
+      docCount: 0,
+      domainCount: 0,
+    },
   ];
   mockAuthState.policy.groups = groups.map(g => ({
     name: g.name, label: g.label, description: g.description, color: g.color,
@@ -238,6 +257,7 @@ function seedResponses(opts: { isGlobalAdmin?: boolean; xss?: boolean } = {}) {
     groups,
     users,
     isGlobalAdmin: isGlobal,
+    canCreateProject: isGlobal,
     adminDomains: isGlobal ? [] : [{ type: 'folder', project: 'Platform', source: 'Docs', path: 'Docs/eng/sec' }],
     readOnly: false,
   });
@@ -297,6 +317,9 @@ describe('AdminPanel enriched Console', () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     mocks.updateDomainAccess.mockResolvedValue({ ok: true });
     mocks.updateDomainAdmins.mockResolvedValue({ ok: true });
+    mocks.createAdminProject.mockResolvedValue({ ok: true, project: { name: 'public-guides', title: 'Public Guides', sources: ['public-guides'], dynamic: true } });
+    mocks.updateAdminProject.mockResolvedValue({ ok: true });
+    mocks.deleteAdminProject.mockResolvedValue({ ok: true, deleted: 'public-guides' });
     mocks.createAdminGroup.mockResolvedValue({ ok: true });
     mocks.updateAdminGroup.mockResolvedValue({ ok: true });
     mocks.deleteAdminGroup.mockResolvedValue({ ok: true, deleted: 'contractor', removedFromUsers: [], referencedDocs: [], referencedDomains: [] });
@@ -330,7 +353,9 @@ describe('AdminPanel enriched Console', () => {
     });
     await flushUi();
 
-    const tabs = [...container.querySelectorAll('.admin-tab')].map(el => el.textContent!.trim());
+    const tabs = [...container.querySelectorAll('[role="tab"]')].map(el => el.textContent!.trim());
+    expect(container.querySelector('.modal-scrim')).toBeNull();
+    expect(container.querySelector('section.admin-page')).not.toBeNull();
     expect(tabs.some(t => t.includes('Projects & Domains'))).toBe(true);
     expect(tabs.some(t => t.includes('Documents & Permissions'))).toBe(true);
     expect(tabs.some(t => t.includes('Groups'))).toBe(true);
@@ -364,13 +389,13 @@ describe('AdminPanel enriched Console', () => {
     });
     await flushUi();
 
-    const tabs = [...container.querySelectorAll('.admin-tab')].map(el => el.textContent!.trim());
+    const tabs = [...container.querySelectorAll('[role="tab"]')].map(el => el.textContent!.trim());
     expect(tabs.some(t => t.includes('Accounts'))).toBe(false);
     expect(container.textContent).toContain('Domain Admin');
     expect(container.textContent).toContain('Folder: Docs/eng/sec (Platform)');
 
     // Switch to Projects & Domains tab -> Domain Admins delegation button is absent for non-global admin
-    const domTab = [...container.querySelectorAll<HTMLButtonElement>('.admin-tab')]
+    const domTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
       .find(b => b.textContent!.includes('Projects & Domains'))!;
     domTab.click();
     await flushUi();
@@ -591,5 +616,78 @@ describe('AdminPanel enriched Console', () => {
     expect(confirmSpy).toHaveBeenCalled();
     expect(mocks.adminUser).toHaveBeenCalledWith('reset-totp', { username: 'alice' });
     confirmSpy.mockRestore();
+  });
+
+  it('allows Global Admin to create a new project and keeps guest strictly read-only in AccessEditor', async () => {
+    mockAuthState.user = {
+      username: 'root',
+      displayName: 'Root Admin',
+      groups: ['admins'],
+      admin: true,
+      authenticated: true,
+    };
+    notifyAuth();
+    seedResponses({ isGlobalAdmin: true });
+    const onProjectsChanged = vi.fn();
+
+    const { container } = render(AdminPanel, {
+      props: {
+        onClose: vi.fn(),
+        onAddAccount: vi.fn(),
+        initialTab: 'domains',
+        onProjectsChanged,
+      },
+    });
+    await flushUi();
+
+    // Create project form
+    const newProjBtn = [...container.querySelectorAll<HTMLButtonElement>('button')]
+      .find(b => b.textContent?.trim() === '+ New project')!;
+    expect(newProjBtn).toBeTruthy();
+    newProjBtn.click();
+    await flushUi();
+
+    const titleInput = container.querySelector<HTMLInputElement>('input[placeholder="Public Guides"]')!;
+    titleInput.value = 'Public Guides';
+    titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    const form = container.querySelector<HTMLFormElement>('form.admin-create-card')!;
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushUi();
+
+    expect(mocks.createAdminProject).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'public-guides',
+      title: 'Public Guides',
+    }));
+    expect(onProjectsChanged).toHaveBeenCalled();
+
+    // Open Permissions on Project Platform and check read-only guest enforcement
+    const projCard = container.querySelector('.admin-domain-card')!;
+    const permBtn = [...projCard.querySelectorAll<HTMLButtonElement>('.admin-doc-actions button')]
+      .find(b => b.textContent?.trim() === 'Permissions')!;
+    permBtn.click();
+    await flushUi();
+
+    const cols = [...projCard.querySelectorAll('.admin-perm-col')];
+    expect(cols.length).toBe(2);
+    expect(cols[0].textContent).toContain('Guest (Public)');
+    expect(cols[1].textContent).not.toContain('Guest (Public)');
+
+    const pubPreset = [...projCard.querySelectorAll<HTMLButtonElement>('.admin-preset-bar button')]
+      .find(b => b.textContent?.includes('Public (guest read-only)'))!;
+    expect(pubPreset).toBeTruthy();
+    pubPreset.click();
+    await flushUi();
+
+    const savePerm = [...projCard.querySelectorAll<HTMLButtonElement>('.admin-perm-editor button')]
+      .find(b => b.textContent?.trim() === 'Save permissions')!;
+    savePerm.click();
+    await flushUi();
+
+    expect(mocks.updateDomainAccess).toHaveBeenCalledWith(
+      { type: 'project', project: 'Platform' },
+      expect.objectContaining({ read: ['guest'] }),
+    );
   });
 });

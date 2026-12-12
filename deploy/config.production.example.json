@@ -13,6 +13,7 @@
   "readOnly": false,
   "theme": "auto",
   "indexDir": "/data/index",
+  "projectsDir": "/data/projects",
   "sources": [
     {
       "name": "Docs",
@@ -79,6 +80,7 @@
     "usersFile": "/data/auth/users.json",
     "groupsFile": "/data/auth/groups.json",
     "domainsFile": "/data/auth/domains.json",
+    "projectsFile": "/data/auth/projects.json",
     "tokensFile": "/data/auth/tokens.json",
     "auditFile": "/data/auth/audit.jsonl",
     "auditLog": true,

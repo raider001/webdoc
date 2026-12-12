@@ -382,6 +382,7 @@
               <GroupChip name={g.name} labelOverride={g.label} colorOverride={g.color} />
               <code class="admin-doc-id">{g.name}</code>
               <span class="admin-domain-chip">{formatDomainScope(g.ownerScope)}</span>
+              {#if g.readOnly}<span class="auth-badge is-warn">Read-only</span>{/if}
               {#if g.protected}<span class="auth-badge">Protected</span>{/if}
               {#if g.isSeed}<span class="auth-badge">Config seed</span>{/if}
             </div>

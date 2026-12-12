@@ -21,7 +21,8 @@ import { elem } from './dom.js';
 import { html } from './html.js';
 import { sunIcon, moonIcon } from './icons.js';
 import { auth, loadAuth, signInRequired, invalidateAccess } from './auth.js';
-import { setupAccountButton, mountSignInWall, restrictedPanel } from './auth-ui.js';
+import { setupAccountButton, mountSignInWall, restrictedPanel, adminPagePanel } from './auth-ui.js';
+import type { AdminPanelTab } from './auth-ui.js';
 import { announce } from './announce.js';
 import { createIndexWatcher } from './index-watch.js';
 import { fetchFolder } from './folders.js';
@@ -286,6 +287,77 @@ let guardEditorLeave: () => Promise<boolean> = async () => true;
 let guardEditorRoute: (hash: string) => Promise<boolean> = async () => true;
 
 let routeSequence = 0;
+let lastDocHash = '';
+const ADMIN_TABS: readonly AdminPanelTab[] = ['domains', 'docs', 'groups', 'accounts', 'trash'];
+
+function leaveAdminViewChrome(): void {
+  document.body.classList.remove('is-admin-view');
+  const ab = el('adminBtn');
+  if (ab) ab.setAttribute('aria-pressed', 'false');
+}
+
+function showAdminPage(tab: AdminPanelTab): void {
+  if (!auth.user || (!auth.user.admin && !auth.user.domainAdmin)) {
+    leaveAdminViewChrome();
+    const fallback = defaultId();
+    if (fallback) navigate(fallback);
+    else showError('Administrator access is required.');
+    return;
+  }
+  state.current = null;
+  state.folder = null;
+  document.body.classList.remove('is-project-start');
+  document.body.classList.add('is-admin-view');
+  const ab = el('adminBtn');
+  if (ab) ab.setAttribute('aria-pressed', 'true');
+  mustEl('editBtn').hidden = true;
+  mustEl('deleteBtn').hidden = true;
+  mustEl('footPrev').hidden = true;
+  mustEl('footNext').hidden = true;
+  const tocPane = el('toc');
+  if (tocPane) tocPane.hidden = true;
+  if (app.setDocChrome) app.setDocChrome('Admin Console', [], [], []);
+  const content = mustEl('content');
+  teardownMounted(content);
+  content.textContent = '';
+  content.appendChild(adminPagePanel(tab, {
+    onClose: () => closeAdminView(),
+    onNavigate: (docId: string) => {
+      leaveAdminViewChrome();
+      navigate(docId);
+    },
+    onTabChange: (nextTab: AdminPanelTab) => {
+      const targetHash = '#/admin/' + nextTab;
+      if (location.hash !== targetHash) {
+        history.replaceState(history.state, '', targetHash);
+      }
+    },
+  }));
+  document.title = 'Admin Console — ' + ((state.site && state.site.siteTitle) || 'WebDocs');
+  announce('Admin Console');
+}
+
+function openAdminView(tab: AdminPanelTab = 'domains'): void {
+  if (!auth.user || (!auth.user.admin && !auth.user.domainAdmin)) return;
+  if (location.hash && location.hash.startsWith('#/') && !location.hash.startsWith('#/admin')) {
+    lastDocHash = location.hash;
+  }
+  const target = '#/admin/' + tab;
+  if (location.hash === target) void route();
+  else location.hash = target;
+}
+
+function closeAdminView(): void {
+  leaveAdminViewChrome();
+  if (lastDocHash && lastDocHash.startsWith('#/') && !lastDocHash.startsWith('#/admin')) {
+    location.hash = lastDocHash;
+    return;
+  }
+  const fallback = defaultId();
+  if (fallback) navigate(fallback);
+  else location.assign('/');
+}
+
 async function route(): Promise<void> {
   const sequence = ++routeSequence;
   const hash = location.hash || '';
@@ -295,6 +367,13 @@ async function route(): Promise<void> {
   const q = raw.indexOf('?');                      // split off ?req=<ID>
   const id = decodeURIComponent(q === -1 ? raw : raw.slice(0, q));
   const query = q === -1 ? '' : raw.slice(q + 1);
+  if (id === 'admin' || id.startsWith('admin/')) {
+    const sub = id.startsWith('admin/') ? id.slice('admin/'.length).split('/')[0] : '';
+    const tab = (ADMIN_TABS.includes(sub as AdminPanelTab) ? sub : 'domains') as AdminPanelTab;
+    return showAdminPage(tab);
+  }
+  leaveAdminViewChrome();
+  lastDocHash = hash;
   // lazy: id -> stub -> loadDoc on demand. defaultId() is undefined when neither a
   // configured defaultDoc nor a cached doc exists, which is the same "nothing to
   // fall back to" the !doc branch below already reports.
@@ -452,6 +531,14 @@ function navigate(id: string) {
 // (map, coverage, authoring) can route, report errors and close the drawer without
 // importing main.ts. The rest of the registry is set by those modules at load.
 app.navigate = navigate;
+app.openAdminView = openAdminView;
+app.closeAdminView = closeAdminView;
+app.refreshSite = async () => {
+  try {
+    state.site = await loadSite();
+    setupProjectMenu(state.site, guardEditorLeave);
+  } catch { /* ignore transient refresh errors */ }
+};
 app.showError = showError;
 app.closeDrawer = () => { if (appDrawer) appDrawer.close(); };
 
@@ -732,7 +819,7 @@ async function boot(): Promise<void> {
   }
   document.body.setAttribute('data-auth', auth.enabled ? (auth.user ? 'user' : 'anon') : 'off');
 
-  if (state.site.startPage) {
+  if (state.site.startPage && !location.hash.startsWith('#/admin')) {
     renderProjectStart(state.site);
     // Hash-only bookmarks entered while on the splash still resolve by source at boot.
     window.addEventListener('hashchange', () => { if (location.hash.startsWith('#/')) location.reload(); });
@@ -767,7 +854,8 @@ async function boot(): Promise<void> {
 
   window.addEventListener('hashchange', route);
   if (!location.hash || !location.hash.startsWith('#/')) {
-    location.replace('#/' + defaultId());
+    const def = defaultId();
+    if (def) location.replace('#/' + def);
   }
   await route();
   startChangeWatcher();

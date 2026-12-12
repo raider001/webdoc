@@ -10,8 +10,8 @@
 #        WEBDOC_AUTH_KEY=<openssl rand -hex 32>
 #        WEBDOC_SMTP_PASSWORD=<your-smtp-password-or-leave-blank-for-local-relay>
 #   3. Create persistent directories owned by UID/GID 10001:
-#        mkdir -p ./data/docs ./data/auth ./data/index
-#        sudo chown -R 10001:10001 ./data/docs ./data/auth ./data/index
+#        mkdir -p ./data/docs ./data/projects ./data/auth ./data/index
+#        sudo chown -R 10001:10001 ./data/docs ./data/projects ./data/auth ./data/index
 #   4. Start the stack:
 #        docker compose -f deploy/docker-compose.yml up -d --build
 #   5. Bootstrap the first passwordless admin (offline, never over HTTP):
@@ -40,6 +40,7 @@ services:
     volumes:
       - ./data/config.json:/data/config.json:ro
       - ./data/docs:/data/docs:rw
+      - ./data/projects:/data/projects:rw
       - ./data/auth:/data/auth:rw
       - ./data/index:/data/index:rw
     read_only: true
