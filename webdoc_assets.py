@@ -11,6 +11,7 @@ Supports path-preserving uploads for rich-media documentation assets:
 All validation of large binaries runs directly against files on disk using bounded
 reads (64 KiB chunks) so 150-200 MiB assets never consume proportional server RAM.
 """
+import codecs
 import hashlib
 import json
 import os
@@ -31,10 +32,68 @@ DEFAULT_ALLOWED_ASSET_EXTS = (
 )
 HARD_ALLOWED_ASSET_EXTS = frozenset(DEFAULT_ALLOWED_ASSET_EXTS)
 
+# Non-executable view/download-only script, shader, and config formats for AI
+# skills and concept prototypes. Opt-in via `assets.codeExtensions` in
+# config.json; NEVER served on `/docs/` (F-09) — only via hardened JSON
+# snippet reads (`/api/snippets/file`), attachment downloads
+# (`/api/assets/<src>/<rel>?download=1`), MCP `read_asset`, and folder bundles.
+CURATED_CODE_EXTS = (
+    ".py", ".pyi",
+    ".sh", ".bash", ".zsh", ".fish", ".ps1", ".psm1", ".psd1", ".bat", ".cmd",
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts",
+    ".rs", ".go", ".rb", ".lua", ".gd", ".cs", ".java", ".kt", ".kts",
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh",
+    ".glsl", ".vert", ".frag", ".comp", ".wgsl", ".hlsl",
+    ".sql", ".graphql", ".gql", ".proto",
+    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".properties",
+    ".css", ".scss", ".sass", ".less", ".html", ".htm", ".xml", ".svelte", ".vue",
+    ".mk", ".cmake", ".dockerfile", ".tf", ".hcl", ".nix", ".r", ".jl", ".swift", ".zig",
+)
+HARD_ALLOWED_CODE_EXTS = frozenset(CURATED_CODE_EXTS)
+TEXT_SNIPPET_DATA_EXTS = frozenset({".txt", ".json", ".csv", ".xml", ".svg"})
+
+CODE_LANGUAGE_MAP = {
+    ".py": "python", ".pyi": "python",
+    ".sh": "shell", ".bash": "bash", ".zsh": "zsh", ".fish": "shell",
+    ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
+    ".bat": "batch", ".cmd": "batch",
+    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "jsx",
+    ".ts": "typescript", ".tsx": "tsx", ".mts": "typescript", ".cts": "typescript",
+    ".rs": "rust", ".go": "go", ".rb": "ruby", ".lua": "lua", ".gd": "gdscript",
+    ".cs": "csharp", ".java": "java", ".kt": "kotlin", ".kts": "kotlin",
+    ".c": "c", ".h": "c", ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".hpp": "cpp", ".hh": "cpp",
+    ".glsl": "glsl", ".vert": "glsl", ".frag": "glsl", ".comp": "glsl",
+    ".wgsl": "wgsl", ".hlsl": "hlsl",
+    ".sql": "sql", ".graphql": "graphql", ".gql": "graphql", ".proto": "protobuf",
+    ".yaml": "yaml", ".yml": "yaml", ".toml": "toml",
+    ".ini": "ini", ".cfg": "ini", ".conf": "ini", ".properties": "ini",
+    ".css": "css", ".scss": "scss", ".sass": "sass", ".less": "less",
+    ".html": "html", ".htm": "html", ".xml": "xml", ".svg": "xml",
+    ".svelte": "svelte", ".vue": "vue",
+    ".mk": "makefile", ".cmake": "cmake", ".dockerfile": "dockerfile",
+    ".tf": "hcl", ".hcl": "hcl", ".nix": "nix", ".r": "r", ".jl": "julia",
+    ".swift": "swift", ".zig": "zig",
+    ".json": "json", ".csv": "csv", ".txt": "text",
+}
+
+BINARY_EXEC_MAGICS = (
+    b"\x7fELF",
+    b"MZ\x90",
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\x00asm",
+)
+
 DEFAULT_MAX_ASSET_BYTES = 200 * 1024 * 1024        # 200 MiB
 DEFAULT_MAX_INLINE_ASSET_BYTES = 16 * 1024 * 1024  # 16 MiB decoded base64 via MCP tool
 DEFAULT_MAX_CHUNK_BYTES = 16 * 1024 * 1024         # 16 MiB per chunked HTTP request
 DEFAULT_MAX_SVG_BYTES = 4 * 1024 * 1024            # 4 MiB raw SVG ceiling
+DEFAULT_MAX_CODE_BYTES = 1 * 1024 * 1024           # 1 MiB UTF-8 script/code ceiling
+DEFAULT_MAX_BUNDLE_BYTES = 50 * 1024 * 1024        # 50 MiB uncompressed folder zip ceiling
+DEFAULT_MAX_BUNDLE_FILES = 500                     # max files per folder zip bundle
 UPLOAD_STAGING_DIR = ".webdoc-uploads"
 UPLOAD_TTL_SECONDS = 1800                          # 30 minutes
 MAX_OPEN_UPLOADS_PER_OWNER = 16
@@ -91,18 +150,167 @@ def parse_assets_config(raw):
     else:
         allowed = DEFAULT_ALLOWED_ASSET_EXTS
 
+    raw_code_exts = raw.get("codeExtensions")
+    if isinstance(raw_code_exts, str) and raw_code_exts.strip().lower() in ("default", "curated"):
+        code_exts = CURATED_CODE_EXTS
+    elif isinstance(raw_code_exts, list):
+        c_clean = []
+        c_seen = set()
+        for item in raw_code_exts:
+            s = str(item or "").strip().lower()
+            if not s:
+                continue
+            if not s.startswith("."):
+                s = "." + s
+            if s in HARD_ALLOWED_CODE_EXTS and s not in c_seen:
+                c_seen.add(s)
+                c_clean.append(s)
+        code_exts = tuple(c_clean)
+    else:
+        code_exts = ()
+
     max_asset = max(1024, min(1024 * 1024 * 1024, _as_int(raw.get("maxAssetBytes"), DEFAULT_MAX_ASSET_BYTES)))
     max_inline = max(1024, min(32 * 1024 * 1024, max_asset, _as_int(raw.get("maxInlineAssetBytes"), DEFAULT_MAX_INLINE_ASSET_BYTES)))
     max_chunk = max(65536, min(64 * 1024 * 1024, max_asset, _as_int(raw.get("maxChunkBytes"), DEFAULT_MAX_CHUNK_BYTES)))
     max_svg = max(1024, min(16 * 1024 * 1024, max_asset, _as_int(raw.get("maxSvgBytes"), DEFAULT_MAX_SVG_BYTES)))
+    max_code = max(1024, min(16 * 1024 * 1024, max_asset, _as_int(raw.get("maxCodeBytes"), DEFAULT_MAX_CODE_BYTES)))
+    max_bundle_bytes = max(1024 * 1024, min(200 * 1024 * 1024, _as_int(raw.get("maxBundleBytes"), DEFAULT_MAX_BUNDLE_BYTES)))
+    max_bundle_files = max(10, min(5000, _as_int(raw.get("maxBundleFiles"), DEFAULT_MAX_BUNDLE_FILES)))
+    allowed_set = frozenset(allowed)
+    code_set = frozenset(code_exts)
     return {
         "allowedExtensions": allowed,
-        "allowedExtensionsSet": frozenset(allowed),
+        "allowedExtensionsSet": allowed_set,
+        "codeExtensions": code_exts,
+        "codeExtensionsSet": code_set,
+        "allUploadExtensionsSet": allowed_set | code_set,
         "maxAssetBytes": max_asset,
         "maxInlineAssetBytes": max_inline,
         "maxChunkBytes": max_chunk,
         "maxSvgBytes": max_svg,
+        "maxCodeBytes": max_code,
+        "maxBundleBytes": max_bundle_bytes,
+        "maxBundleFiles": max_bundle_files,
     }
+
+
+def language_for_ext(ext):
+    return CODE_LANGUAGE_MAP.get(str(ext or "").lower(), "text")
+
+
+def is_code_ext(ext, assets_cfg):
+    e = str(ext or "").lower()
+    return e in assets_cfg.get("codeExtensionsSet", frozenset())
+
+
+def is_snippet_readable_ext(ext, assets_cfg):
+    e = str(ext or "").lower()
+    return e in assets_cfg.get("codeExtensionsSet", frozenset()) or e in TEXT_SNIPPET_DATA_EXTS
+
+
+def parse_line_range(spec, total_lines):
+    """Parse optional 1-based inclusive line range ('10', '1-60', '20-') -> (start, end) or None."""
+    raw = str(spec or "").strip()
+    if not raw:
+        return (1, total_lines)
+    if total_lines <= 0:
+        return (1, 0)
+    m = re.fullmatch(r"(\d+)(?:\s*[-:]\s*(\d*))?", raw)
+    if not m:
+        return None
+    start = int(m.group(1))
+    if m.group(2) is None:
+        end = start
+    elif m.group(2) == "":
+        end = total_lines
+    else:
+        end = int(m.group(2))
+    if start < 1 or end < start:
+        return None
+    start = min(start, total_lines)
+    end = min(end, total_lines)
+    return (start, end)
+
+
+def validate_code_text(filepath, max_bytes):
+    """Validate that a staged script/code file is bounded, non-binary UTF-8 text."""
+    try:
+        size = os.path.getsize(filepath)
+    except OSError:
+        return 400, "staged asset file unavailable", 0, ""
+    if size <= 0:
+        return 400, "empty asset body", 0, ""
+    if size > max_bytes:
+        return 413, "code/script asset exceeds maxCodeBytes (%d bytes)" % max_bytes, 0, ""
+    h = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    first = True
+    try:
+        with open(filepath, "rb") as fh:
+            while True:
+                chunk = fh.read(CHUNK_IO_BYTES)
+                if not chunk:
+                    break
+                if first:
+                    first = False
+                    for magic in BINARY_EXEC_MAGICS:
+                        if chunk.startswith(magic):
+                            return 415, "binary executables are not allowed", 0, ""
+                if b"\x00" in chunk:
+                    return 415, "script/code assets must be plain UTF-8 text (NUL byte rejected)", 0, ""
+                h.update(chunk)
+                decoder.decode(chunk, False)
+        decoder.decode(b"", True)
+    except UnicodeDecodeError:
+        return 415, "script/code assets must be valid UTF-8 text", 0, ""
+    except OSError:
+        return 500, "could not read staged code asset", 0, ""
+    return 200, None, size, h.hexdigest()
+
+
+def read_utf8_snippet(filepath, max_bytes, line_spec=None):
+    """Read a UTF-8 script/text asset cleanly with optional 1-based line slicing."""
+    try:
+        size = os.path.getsize(filepath)
+    except OSError:
+        return None, (404, "not found")
+    if size > max_bytes:
+        return None, (413, "file exceeds snippet read limit (%d bytes)" % max_bytes)
+    try:
+        with open(filepath, "rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except OSError:
+        return None, (404, "not found")
+    if len(raw) > max_bytes:
+        return None, (413, "file exceeds snippet read limit (%d bytes)" % max_bytes)
+    if b"\x00" in raw:
+        return None, (415, "binary file cannot be rendered as a text snippet")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None, (415, "file is not valid UTF-8 text")
+    digest = hashlib.sha256(raw).hexdigest()
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    all_lines = norm.split("\n")
+    if all_lines and all_lines[-1] == "":
+        all_lines = all_lines[:-1]
+    total_lines = len(all_lines)
+    parsed = parse_line_range(line_spec, total_lines)
+    if parsed is None:
+        return None, (400, "invalid lines specification (use e.g. '1-60' or '15')")
+    start_line, end_line = parsed
+    if total_lines == 0:
+        sliced = ""
+    else:
+        sliced = "\n".join(all_lines[start_line - 1:end_line])
+    return {
+        "size": len(raw),
+        "sha256": digest,
+        "totalLines": total_lines,
+        "startLine": start_line,
+        "endLine": end_line,
+        "content": sliced,
+    }, None
 
 
 def sha256_file(path):
@@ -340,9 +548,14 @@ def validate_and_prepare_file(ext, staged_path, assets_cfg):
     Returns (status_code, error_message_or_None, final_size, final_sha256).
     """
     ext = str(ext or "").lower()
-    if ext not in assets_cfg["allowedExtensionsSet"]:
-        allowed = ", ".join(assets_cfg["allowedExtensions"])
+    in_media = ext in assets_cfg["allowedExtensionsSet"]
+    in_code = ext in assets_cfg.get("codeExtensionsSet", frozenset())
+    if not in_media and not in_code:
+        allowed = ", ".join(list(assets_cfg["allowedExtensions"]) + list(assets_cfg.get("codeExtensions", ())))
         return 415, "unsupported asset extension '%s' (allowed: %s)" % (ext, allowed), 0, ""
+
+    if in_code and not in_media:
+        return validate_code_text(staged_path, assets_cfg.get("maxCodeBytes", DEFAULT_MAX_CODE_BYTES))
 
     try:
         size = os.path.getsize(staged_path)

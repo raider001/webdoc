@@ -48,6 +48,18 @@ describe('FolderPage', () => {
     writer.container.querySelector<HTMLButtonElement>('.folder-page-write button')!.click();
     expect(onCreatePage).toHaveBeenCalledOnce();
   });
+
+  it('offers a .zip bundle download link when the folder has entries and hides it when empty', () => {
+    const filled = render(FolderPage, { props: { info } });
+    const link = filled.container.querySelector<HTMLAnchorElement>('a.folder-bundle-btn')!;
+    expect(link).not.toBeNull();
+    expect(link.getAttribute('href')).toBe('/api/bundles/download?path=Guides%2Fkit');
+    expect(link.getAttribute('download')).toBe('kit.zip');
+    filled.unmount();
+
+    const empty = render(FolderPage, { props: { info: { ...info, folders: [], docs: [] } } });
+    expect(empty.container.querySelector('a.folder-bundle-btn')).toBeNull();
+  });
 });
 
 describe('Crumbs', () => {

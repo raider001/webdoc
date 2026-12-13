@@ -30,7 +30,7 @@ from webdoc_parse_worker import ParserBusyError
 
 
 PROTOCOL_VERSION = "2025-03-26"
-SERVER_INFO = {"name": "webdocs-mcp", "version": "1.1.0"}
+SERVER_INFO = {"name": "webdocs-mcp", "version": "1.2.0"}
 MAX_MCP_BODY = 4 * 1024 * 1024
 HISTORY_DIR = ".webdoc-history"
 TRASH_DIR = ".webdoc-trash"
@@ -287,7 +287,7 @@ def _all_tool_specs():
             "name": "upload_asset",
             "scopes": ("assets:write", "docs:write"),
             "writable": True,
-            "description": "Path-preserving upload for validated rich-media assets (.png, .jpg, .gif, .webp, sanitized .svg, .glb, .mp3, etc.) with SHA-256 skip-if-identical idempotency. For large binaries exceeding maxInlineAssetBytes, use streaming PUT /api/assets/{source}/{path} or chunked POST /api/assets/uploads with the same Bearer token.",
+            "description": "Path-preserving upload for validated rich-media assets (.png, .jpg, .gif, .webp, sanitized .svg, .glb, .mp3, etc.) and configured non-executable script/code files (assets.codeExtensions) with SHA-256 skip-if-identical idempotency. For large binaries exceeding maxInlineAssetBytes, use streaming PUT /api/assets/{source}/{path} or chunked POST /api/assets/uploads with the same Bearer token.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -298,6 +298,22 @@ def _all_tool_specs():
                     "sha256": {"type": "string", "description": "Optional 64-hex SHA-256 of raw bytes for integrity check and skipIfIdentical"},
                     "skipIfIdentical": {"type": "boolean", "default": True},
                     "overwrite": {"type": "boolean", "default": True},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "read_asset",
+            "scope": "docs:read",
+            "description": "Read a UTF-8 script, code, or text/data asset (e.g. bundled AI skill scripts or reference files) with optional 1-based line range ('1-80'). Enforces live ACLs and token confinement.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "source": {"type": "string"},
+                    "path": {"type": "string", "description": "Asset path like 'Skills/my-skill/scripts/validate.py'"},
+                    "lines": {"type": "string", "description": "Optional 1-based inclusive line range like '1-60' or '25'"},
                 },
                 "required": ["path"],
                 "additionalProperties": False,
@@ -585,10 +601,14 @@ def _capabilities_payload(handler, token):
         "plugins": list(root_cfg.get("plugins") or []),
         "assets": {
             "allowedExtensions": list(assets_cfg["allowedExtensions"]),
+            "codeExtensions": list(assets_cfg.get("codeExtensions", ())),
             "maxAssetBytes": int(assets_cfg["maxAssetBytes"]),
             "maxInlineAssetBytes": int(assets_cfg["maxInlineAssetBytes"]),
             "maxChunkBytes": int(assets_cfg["maxChunkBytes"]),
             "maxSvgBytes": int(assets_cfg["maxSvgBytes"]),
+            "maxCodeBytes": int(assets_cfg.get("maxCodeBytes", webdoc_assets.DEFAULT_MAX_CODE_BYTES)),
+            "maxBundleBytes": int(assets_cfg.get("maxBundleBytes", webdoc_assets.DEFAULT_MAX_BUNDLE_BYTES)),
+            "maxBundleFiles": int(assets_cfg.get("maxBundleFiles", webdoc_assets.DEFAULT_MAX_BUNDLE_FILES)),
             "maxSourceDiskBytes": int(root_cfg.get("maxSourceDiskBytes", 512 * 1024 * 1024)),
             "directUploadEndpoint": {
                 "method": "PUT",
@@ -609,6 +629,18 @@ def _capabilities_payload(handler, token):
             "statEndpoint": {
                 "method": "GET",
                 "pathTemplate": "/api/assets/{source}/{path}",
+            },
+            "downloadEndpoint": {
+                "method": "GET",
+                "pathTemplate": "/api/assets/{source}/{path}?download=1",
+            },
+            "snippetEndpoint": {
+                "method": "GET",
+                "pathTemplate": "/api/snippets/file?src={source}/{path}",
+            },
+            "bundleEndpoint": {
+                "method": "GET",
+                "pathTemplate": "/api/bundles/download?path={source}/{folder}",
             },
             "supportsRangeRequests": True,
             "supportsSkipIfIdentical": True,
@@ -654,7 +686,10 @@ def _stat_one_asset(handler, token, raw_path):
     if not fspath or not os.path.isfile(fspath):
         return {"path": src_name + "/" + rel, "exists": False}
     ext = os.path.splitext(fspath)[1].lower()
-    if ext == ".md" or ext not in ALLOWED_DOC_EXTS:
+    assets_cfg = handler.config.get("assets") or webdoc_assets.parse_assets_config(None)
+    in_docs = (ext in ALLOWED_DOC_EXTS and ext != ".md")
+    in_code = webdoc_assets.is_code_ext(ext, assets_cfg)
+    if ext == ".md" or (not in_docs and not in_code):
         return {"path": src_name + "/" + rel, "exists": False}
     if not handler._asset_readable(src_name, rel):
         return {"path": src_name + "/" + rel, "exists": False}
@@ -663,17 +698,25 @@ def _stat_one_asset(handler, token, raw_path):
         mtime = int(os.path.getmtime(fspath))
     except OSError:
         return {"path": src_name + "/" + rel, "exists": False}
-    url = "/docs/" + urllib.parse.quote(src_name) + "/" + "/".join(
-        urllib.parse.quote(seg) for seg in rel.split("/")
-    )
+    quoted_rel = "/".join(urllib.parse.quote(seg) for seg in rel.split("/"))
+    asset_id = src_name + "/" + rel
+    url = ("/docs/" + urllib.parse.quote(src_name) + "/" + quoted_rel) if in_docs else None
+    download_url = "/api/assets/" + urllib.parse.quote(src_name) + "/" + quoted_rel + "?download=1"
+    is_snippet = webdoc_assets.is_snippet_readable_ext(ext, assets_cfg)
+    snippet_url = ("/api/snippets/file?src=" + urllib.parse.quote(asset_id, safe="/")) if is_snippet else None
+    out_ctype = "text/plain; charset=utf-8" if (in_code and not in_docs) else _content_type(fspath)
     return {
-        "path": src_name + "/" + rel,
+        "path": asset_id,
         "exists": True,
         "size": size,
         "sha256": digest,
         "mtime": mtime,
-        "contentType": _content_type(fspath),
+        "contentType": out_ctype,
         "url": url,
+        "downloadUrl": download_url,
+        **({"snippetUrl": snippet_url} if snippet_url else {}),
+        "isCode": in_code,
+        **({"language": webdoc_assets.language_for_ext(ext)} if is_snippet else {}),
     }
 
 
@@ -1094,13 +1137,17 @@ def _dispatch_tool(handler, token, name, args):
             if os.path.isfile(fspath):
                 cur_sha, cur_size = webdoc_assets.sha256_file(fspath)
                 if cur_sha == norm_sha:
-                    from serve import content_type as _content_type
-                    url = "/docs/" + urllib.parse.quote(src["name"]) + "/" + "/".join(
-                        urllib.parse.quote(seg) for seg in rel.split("/")
-                    )
+                    from serve import ALLOWED_DOC_EXTS, content_type as _content_type
+                    quoted_rel = "/".join(urllib.parse.quote(seg) for seg in rel.split("/"))
+                    in_docs = _ext in ALLOWED_DOC_EXTS
+                    is_code = webdoc_assets.is_code_ext(_ext, assets_cfg)
+                    url = ("/docs/" + urllib.parse.quote(src["name"]) + "/" + quoted_rel) if in_docs else None
+                    download_url = "/api/assets/" + urllib.parse.quote(src["name"]) + "/" + quoted_rel + "?download=1"
+                    out_ctype = "text/plain; charset=utf-8" if (is_code and not in_docs) else _content_type(fspath)
                     return _tool_ok({
                         "ok": True, "path": src["name"] + "/" + rel, "url": url,
-                        "size": cur_size, "sha256": cur_sha, "contentType": _content_type(fspath),
+                        "downloadUrl": download_url, "isCode": is_code,
+                        "size": cur_size, "sha256": cur_sha, "contentType": out_ctype,
                         "created": False, "unchanged": True, "skipped": True,
                     }), "allow"
             return _tool_err("asset does not match sha256; supply base64Data or upload via HTTP /api/assets", 400), "deny"
@@ -1152,6 +1199,54 @@ def _dispatch_tool(handler, token, name, args):
             return _tool_err(payload.get("error", "upload failed"), code, payload), "deny"
         return _tool_ok(payload), "allow"
 
+    if name == "read_asset":
+        from serve import safe_join, blocked_path
+        asset_path = _qualify_asset_path(args.get("path"), args.get("source"))
+        if not asset_path or "/" not in asset_path:
+            return _tool_err("path must be '<source>/<relative-path>' (or pass source + path)", 400), "deny"
+        src_name, _, rel = asset_path.partition("/")
+        rel = rel.strip("/")
+        if not src_name or not rel or any(seg in ("", ".", "..") or seg.startswith(".") for seg in rel.split("/")):
+            return _tool_err("invalid asset path", 400), "deny"
+        if not token.allows_path(src_name + "/" + rel):
+            return _tool_err("token path restriction denies reading '%s'" % asset_path, 403), "deny"
+        src = handler._source(src_name)
+        if not src or blocked_path(src, rel):
+            return _tool_err("not found", 404), "deny"
+        fspath = safe_join(src["path"], rel)
+        if not fspath or not os.path.isfile(fspath):
+            return _tool_err("not found", 404), "deny"
+        ext = os.path.splitext(fspath)[1].lower()
+        assets_cfg = handler.config.get("assets") or webdoc_assets.parse_assets_config(None)
+        if ext == ".md":
+            return _tool_err("use read_doc for Markdown documents", 400), "deny"
+        if not webdoc_assets.is_snippet_readable_ext(ext, assets_cfg):
+            return _tool_err("asset type '%s' cannot be read as UTF-8 text" % (ext or "(none)"), 415), "deny"
+        if not handler._asset_readable(src_name, rel):
+            return _tool_err("not found", 404), "deny"
+        if ext == ".xml" and not handler._can_run_source(src_name):
+            return _tool_err("not found", 404), "deny"
+        max_code = int(assets_cfg.get("maxCodeBytes", webdoc_assets.DEFAULT_MAX_CODE_BYTES))
+        data, err = webdoc_assets.read_utf8_snippet(fspath, max_code, line_spec=args.get("lines"))
+        if err:
+            return _tool_err(err[1], err[0]), "deny"
+        quoted_rel = "/".join(urllib.parse.quote(seg) for seg in rel.split("/"))
+        download_url = "/api/assets/" + urllib.parse.quote(src_name) + "/" + quoted_rel + "?download=1"
+        return _tool_ok({
+            "path": src_name + "/" + rel,
+            "filename": os.path.basename(fspath),
+            "extension": ext,
+            "language": webdoc_assets.language_for_ext(ext),
+            "size": data["size"],
+            "sha256": data["sha256"],
+            "totalLines": data["totalLines"],
+            "startLine": data["startLine"],
+            "endLine": data["endLine"],
+            "downloadUrl": download_url,
+            "untrustedDocumentContent": True,
+            "content": data["content"],
+        }), "allow"
+
     if name == "stat_asset":
         src_arg = args.get("source")
         batch = args.get("paths")
@@ -1195,6 +1290,8 @@ def _dispatch_tool(handler, token, name, args):
             }
         found = []
         src_root = os.path.realpath(src["path"])
+        assets_cfg = handler.config.get("assets") or webdoc_assets.parse_assets_config(None)
+        code_exts = assets_cfg.get("codeExtensionsSet", frozenset())
 
         def _collect_dir(fsdir, rel_prefix):
             try:
@@ -1217,7 +1314,9 @@ def _dispatch_tool(handler, token, name, args):
                 if not os.path.isfile(full):
                     continue
                 ext = os.path.splitext(fn)[1].lower()
-                if ext == ".md" or ext not in ALLOWED_DOC_EXTS:
+                in_docs = (ext in ALLOWED_DOC_EXTS and ext != ".md")
+                in_code = ext in code_exts
+                if ext == ".md" or (not in_docs and not in_code):
                     continue
                 if ext_filter is not None and ext not in ext_filter:
                     continue
@@ -1230,15 +1329,20 @@ def _dispatch_tool(handler, token, name, args):
                     st = os.stat(full)
                 except OSError:
                     continue
-                url = "/docs/" + urllib.parse.quote(src_name) + "/" + "/".join(
-                    urllib.parse.quote(seg) for seg in child_rel.split("/")
-                )
+                quoted_rel = "/".join(urllib.parse.quote(seg) for seg in child_rel.split("/"))
+                url = ("/docs/" + urllib.parse.quote(src_name) + "/" + quoted_rel) if in_docs else None
+                download_url = "/api/assets/" + urllib.parse.quote(src_name) + "/" + quoted_rel + "?download=1"
+                is_snippet = webdoc_assets.is_snippet_readable_ext(ext, assets_cfg)
+                out_ctype = "text/plain; charset=utf-8" if (in_code and not in_docs) else _content_type(full)
                 found.append({
                     "path": asset_id,
                     "size": int(st.st_size),
                     "mtime": int(st.st_mtime),
-                    "contentType": _content_type(full),
+                    "contentType": out_ctype,
                     "url": url,
+                    "downloadUrl": download_url,
+                    "isCode": in_code,
+                    **({"language": webdoc_assets.language_for_ext(ext)} if is_snippet else {}),
                 })
 
         _collect_dir(base_dir, sub_rel)

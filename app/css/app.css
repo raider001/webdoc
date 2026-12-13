@@ -308,6 +308,8 @@ body.is-map-split #graphOverlay { left:calc(var(--split-reader, 50vw) + 8px); }
    The page generated for a folder with no page file (app/svelte/FolderPage.svelte):
    its sub-folders and documents as cards. `.doc.folder-page` outranks the in-body
    link underline rule below, which would otherwise draw on every card. */
+.folder-page-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px 12px; margin:12px 0 4px; }
+.doc.folder-page a.folder-bundle-btn { background-image:none; text-decoration:none; }
 .folder-page-write { display:flex; align-items:center; flex-wrap:wrap; gap:8px 12px; margin:16px 0 4px; }
 .folder-page-btn-icon { display:inline-flex; font-size:15px; }
 .folder-page-hint { color:var(--muted); font-size:13px; }

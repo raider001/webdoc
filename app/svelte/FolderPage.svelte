@@ -16,6 +16,7 @@
 -->
 <script lang="ts">
   import { folderIcon, pageIcon, lockIcon, plusIcon } from '/js/icons.js';
+  import { projectUrl } from '/js/project.js';
   import type { FolderInfo } from '/js/folders.js';
   import { icon } from './actions/icon.js';
 
@@ -35,11 +36,23 @@
     info.folders.length ? plural(info.folders.length, 'folder', 'folders') : '',
     info.docs.length ? plural(info.docs.length, 'page', 'pages') : '',
   ].filter(Boolean).join(' · ') || 'This folder is empty.');
+
+  const hasEntries = $derived(info.folders.length > 0 || info.docs.length > 0);
+  const bundleHref = $derived(
+    info.path ? projectUrl('/api/bundles/download?path=' + encodeURIComponent(info.path)) : ''
+  );
+  const bundleFileName = $derived((info.name || info.path.split('/').pop() || 'bundle') + '.zip');
 </script>
 
 <article class="doc folder-page" data-folder={info.path}>
   <h1>{info.title}</h1>
   <p class="doc-lede">{summary}</p>
+
+  {#if hasEntries && bundleHref}
+    <div class="folder-page-actions">
+      <a class="btn folder-bundle-btn" href={bundleHref} download={bundleFileName}>Download bundle (.zip)</a>
+    </div>
+  {/if}
 
   {#if canWrite && onCreatePage}
     <div class="folder-page-write">

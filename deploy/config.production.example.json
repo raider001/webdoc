@@ -36,10 +36,14 @@
   "maxConnectionsPerIp": 64,
   "assets": {
     "allowedExtensions": [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".glb", ".mp3", ".ogg", ".wav", ".flac", ".m4a", ".pdf", ".csv", ".json", ".txt"],
+    "codeExtensions": [".py", ".sh", ".ps1", ".js", ".mjs", ".ts", ".rs", ".go", ".gd", ".cs", ".cpp", ".h", ".wgsl", ".glsl", ".lua", ".sql", ".yaml", ".yml", ".toml", ".css", ".html", ".xml"],
     "maxAssetBytes": 209715200,
     "maxInlineAssetBytes": 16777216,
     "maxChunkBytes": 16777216,
-    "maxSvgBytes": 4194304
+    "maxSvgBytes": 4194304,
+    "maxCodeBytes": 1048576,
+    "maxBundleBytes": 52428800,
+    "maxBundleFiles": 500
   },
   "mcp": {
     "enabled": true,

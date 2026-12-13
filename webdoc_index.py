@@ -28,7 +28,7 @@ from fnmatch import fnmatchcase
 
 import webdoc_access
 
-SCHEMA_VERSION = 15  # rebuild once: extract model-viewer and music-player asset references for doc_asset ACLs
+SCHEMA_VERSION = 16  # rebuild once: extract code-snippet asset references alongside model-viewer/music-player for doc_asset ACLs
 
 # ---- extraction regexes (ported from the client) ---------------------------
 META_RE = re.compile(r'^﻿?\s*<!--\s*meta\b(?!\s+(?:start|end)\b)(.*?)-->\s*', re.I | re.S)
@@ -271,6 +271,8 @@ def extract_links(body):
                 for tr in raw_tracks:
                     if isinstance(tr, dict):
                         _add_widget_asset(tr.get('src') or tr.get('url') or tr.get('file'))
+        elif wname == 'code-snippet':
+            _add_widget_asset(options.get('src'))
     return list(dict.fromkeys(out))
 
 

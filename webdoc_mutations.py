@@ -1850,8 +1850,9 @@ class MutationHandler:
         if ext == ".md" or ext in (".sqlite", ".sqlite-wal", ".sqlite-shm"):
             return None, (400, {"error": "use document endpoints for .md files; database files are forbidden"})
         assets_cfg = self._assets_cfg()
-        if check_ext and ext not in assets_cfg["allowedExtensionsSet"]:
-            allowed = ", ".join(assets_cfg["allowedExtensions"])
+        all_exts = assets_cfg.get("allUploadExtensionsSet", assets_cfg["allowedExtensionsSet"])
+        if check_ext and ext not in all_exts:
+            allowed = ", ".join(list(assets_cfg["allowedExtensions"]) + list(assets_cfg.get("codeExtensions", ())))
             return None, (415, {"error": "unsupported asset format '%s' (allowed: %s)" % (ext or "(none)", allowed)})
         fspath = safe_join(src["path"], rel)
         if not fspath:
@@ -1895,12 +1896,17 @@ class MutationHandler:
     def _commit_staged_asset(self, src, rel_path, fspath, ext, staged_path,
                              expected_sha256="", skip_if_identical=True, overwrite=True):
         """Validate staged file, enforce integrity/idempotency/quota, and move atomically."""
-        from serve import content_type as _content_type
+        from serve import ALLOWED_DOC_EXTS, content_type as _content_type
         assets_cfg = self._assets_cfg()
         asset_id = src["name"] + "/" + rel_path
-        url = "/docs/" + urllib.parse.quote(src["name"]) + "/" + "/".join(
-            urllib.parse.quote(seg) for seg in rel_path.split("/")
-        )
+        quoted_rel = "/".join(urllib.parse.quote(seg) for seg in rel_path.split("/"))
+        servable_on_docs = ext in ALLOWED_DOC_EXTS
+        url = ("/docs/" + urllib.parse.quote(src["name"]) + "/" + quoted_rel) if servable_on_docs else None
+        download_url = "/api/assets/" + urllib.parse.quote(src["name"]) + "/" + quoted_rel + "?download=1"
+        is_code = webdoc_assets.is_code_ext(ext, assets_cfg)
+        is_snippet = webdoc_assets.is_snippet_readable_ext(ext, assets_cfg)
+        snippet_url = ("/api/snippets/file?src=" + urllib.parse.quote(asset_id, safe="/")) if is_snippet else None
+        out_ctype = "text/plain; charset=utf-8" if (is_code and not servable_on_docs) else _content_type(fspath)
         raw_sha_expected = webdoc_assets.normalize_sha256(expected_sha256)
         if expected_sha256 and not raw_sha_expected:
             return 400, {"error": "invalid sha256 (expected 64 lowercase hex characters)"}
@@ -1937,9 +1943,13 @@ class MutationHandler:
                         "ok": True,
                         "path": asset_id,
                         "url": url,
+                        "downloadUrl": download_url,
+                        **({"snippetUrl": snippet_url} if snippet_url else {}),
+                        "isCode": is_code,
+                        **({"language": webdoc_assets.language_for_ext(ext)} if is_snippet else {}),
                         "size": existing_size,
                         "sha256": cur_sha,
-                        "contentType": _content_type(fspath),
+                        "contentType": out_ctype,
                         "created": False,
                         "unchanged": True,
                         "skipped": True,
@@ -1958,6 +1968,10 @@ class MutationHandler:
             try:
                 os.makedirs(os.path.dirname(fspath), exist_ok=True)
                 os.replace(staged_path, fspath)
+                try:
+                    os.chmod(fspath, 0o644)
+                except OSError:
+                    pass
             except OSError:
                 return 500, {"error": "could not save asset"}
 
@@ -1967,9 +1981,13 @@ class MutationHandler:
             "ok": True,
             "path": asset_id,
             "url": url,
+            "downloadUrl": download_url,
+            **({"snippetUrl": snippet_url} if snippet_url else {}),
+            "isCode": is_code,
+            **({"language": webdoc_assets.language_for_ext(ext)} if is_snippet else {}),
             "size": final_size,
             "sha256": final_sha,
-            "contentType": _content_type(fspath),
+            "contentType": out_ctype,
             "created": not existed,
             "unchanged": False,
             "skipped": False,
@@ -2138,6 +2156,10 @@ class MutationHandler:
             return self._json(413, {"error": "asset exceeds maxAssetBytes (%d bytes)" % assets_cfg["maxAssetBytes"]})
         if ext == ".svg" and total_size > assets_cfg["maxSvgBytes"]:
             return self._json(413, {"error": "SVG exceeds maxSvgBytes (%d bytes)" % assets_cfg["maxSvgBytes"]})
+        if (ext in assets_cfg.get("codeExtensionsSet", frozenset())
+                and ext not in assets_cfg["allowedExtensionsSet"]
+                and total_size > assets_cfg.get("maxCodeBytes", webdoc_assets.DEFAULT_MAX_CODE_BYTES)):
+            return self._json(413, {"error": "code/script asset exceeds maxCodeBytes (%d bytes)" % assets_cfg["maxCodeBytes"]})
 
         raw_sha = str(body.get("sha256") or "").strip()
         norm_sha = webdoc_assets.normalize_sha256(raw_sha)

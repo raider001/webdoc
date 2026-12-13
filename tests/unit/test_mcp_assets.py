@@ -3,11 +3,13 @@ MCP capability discovery, Range 206 streaming, widget asset ACLs, and clean ACL 
 """
 import base64
 import hashlib
+import io
 import json
 import os
 import struct
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 import webdoc_assets
@@ -160,15 +162,18 @@ class TestAssetValidatorsAndIndexing(unittest.TestCase):
 class TestMcpAssetsAndRangeEndToEnd(unittest.TestCase):
     """End-to-end HTTP + MCP tests for rich-media asset uploads, capabilities, Range 206, and ACLs."""
 
-    def _make_fixture(self, *, max_inline=4096, max_chunk=2048):
+    def _make_fixture(self, *, max_inline=4096, max_chunk=2048, code_extensions=None, extra_files=None):
+        assets_extra = {
+            "maxAssetBytes": 10 * 1024 * 1024,
+            "maxInlineAssetBytes": max_inline,
+            "maxChunkBytes": max_chunk,
+            "maxSvgBytes": 1024 * 1024,
+        }
+        if code_extensions is not None:
+            assets_extra["codeExtensions"] = code_extensions
         extra = {
             "plugins": ["mermaid", "model-viewer", "music-player"],
-            "assets": {
-                "maxAssetBytes": 10 * 1024 * 1024,
-                "maxInlineAssetBytes": max_inline,
-                "maxChunkBytes": max_chunk,
-                "maxSvgBytes": 1024 * 1024,
-            },
+            "assets": assets_extra,
             "mcp": {
                 "enabled": True,
                 "maxCallsPerMinute": 500,
@@ -191,6 +196,8 @@ class TestMcpAssetsAndRangeEndToEnd(unittest.TestCase):
                 '<!--meta end {"widget": "model-viewer"}-->\n'
             ),
         }
+        if extra_files:
+            files.update(extra_files)
         return HardeningFixture(
             auth={"writeGroups": ["editors"], "aclGroups": ["admins"]},
             extra_config=extra,
@@ -569,6 +576,230 @@ class TestMcpAssetsAndRangeEndToEnd(unittest.TestCase):
             events = {row.get("event") for row in audit_rows}
             self.assertIn("asset.upload", events)
             self.assertIn("asset.delete", events)
+        finally:
+            fx.close()
+
+    def test_code_snippets_non_executable_f09_read_asset_and_skill_bundle_zip(self):
+        # 1. Unit checks: codeExtensions opt-in, ELF/NUL rejection, and code-snippet link extraction
+        cfg_default = webdoc_assets.parse_assets_config(None)
+        self.assertEqual(cfg_default["codeExtensions"], ())
+        cfg_code = webdoc_assets.parse_assets_config({"codeExtensions": [".py", ".sh", ".js", ".html", ".yaml"]})
+        self.assertIn(".py", cfg_code["codeExtensionsSet"])
+
+        with tempfile.TemporaryDirectory() as td:
+            py_ok = Path(td) / "ok.py"
+            py_ok.write_text("#!/usr/bin/env python3\nprint('hi')\n", encoding="utf-8")
+            code_off, _, _, _ = webdoc_assets.validate_and_prepare_file(".py", str(py_ok), cfg_default)
+            self.assertEqual(code_off, 415)
+            code_on, err_on, sz, sha = webdoc_assets.validate_and_prepare_file(".py", str(py_ok), cfg_code)
+            self.assertEqual(code_on, 200, err_on)
+            self.assertGreater(sz, 0)
+            self.assertEqual(len(sha), 64)
+
+            elf_bad = Path(td) / "fake.py"
+            elf_bad.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 32)
+            code_elf, err_elf, _, _ = webdoc_assets.validate_and_prepare_file(".py", str(elf_bad), cfg_code)
+            self.assertEqual(code_elf, 415, err_elf)
+
+            nul_bad = Path(td) / "nul.sh"
+            nul_bad.write_bytes(b"echo hi\x00evil\n")
+            code_nul, _, _, _ = webdoc_assets.validate_and_prepare_file(".sh", str(nul_bad), cfg_code)
+            self.assertEqual(code_nul, 415)
+
+        skill_md = (
+            '<!--meta {"title": "Mesh Audit Skill"} -->\n'
+            '# Mesh Audit Skill\n\n'
+            '<!--meta start {"widget": "bundle", "title": "Download Skill (.zip)"}-->\n'
+            '<!--meta end {"widget": "bundle"}-->\n\n'
+            '<!--meta start {"widget": "code-snippet", "src": "./scripts/audit.py", "lines": "1-4"}-->\n'
+            '<!--meta end {"widget": "code-snippet"}-->\n\n'
+            'See [audit rules](references/rules.yaml) for threshold settings.\n\n'
+            '<!--access start {"read": ["admins"]}-->\n'
+            'ADMIN_ONLY_SECRET_CLAUSE\n\n'
+            '<!--meta start {"widget": "code-snippet", "src": "./scripts/admin_only.py"}-->\n'
+            '<!--meta end {"widget": "code-snippet"}-->\n'
+            '<!--access end-->\n'
+        )
+        extracted = [t for t, _ in webdoc_index.extract_links(skill_md)]
+        self.assertIn("./scripts/audit.py", extracted)
+
+        # 2. Live HTTP + MCP end-to-end test
+        fx = self._make_fixture(
+            max_inline=65536,
+            max_chunk=65536,
+            code_extensions=[".py", ".sh", ".js", ".html", ".yaml"],
+            extra_files={
+                "skills/mesh-audit/SKILL.md": skill_md,
+                "skills/mesh-audit/internal.md": (
+                    '<!--meta {"title": "Internal", "access": {"read": ["admins"], "hidden": true}} -->\n'
+                    '# Internal Admin Notes\nTOP_SECRET_INTERNAL\n'
+                ),
+            },
+        )
+        try:
+            _, _, admin_cookies = fx.login("admin", "admin-password-123")
+            _, _, editor_cookies = fx.login("editor", "editor-password-123")
+            admin_tok = self._mint(fx, admin_cookies, name="skill-admin", scopes=["docs:read", "assets:write", "assets:delete"])
+            editor_tok = self._mint(fx, editor_cookies, name="skill-editor", scopes=["docs:read"])
+
+            # Capabilities advertise codeExtensions + snippet/download/bundle endpoints
+            st, cap_body, _ = self._mcp(fx, "tools/call", {"name": "get_capabilities", "arguments": {}}, token=admin_tok)
+            self.assertEqual(st, 200)
+            caps = cap_body["result"]["structuredContent"]
+            self.assertIn(".py", caps["assets"]["codeExtensions"])
+            self.assertIn(".js", caps["assets"]["codeExtensions"])
+            self.assertIn("snippetEndpoint", caps["assets"])
+            self.assertIn("downloadEndpoint", caps["assets"])
+            self.assertIn("bundleEndpoint", caps["assets"])
+
+            # Upload scripts & config into the AI skill folder
+            audit_py = "#!/usr/bin/env python3\ndef check():\n    return 'ok'\nprint(check())\n"
+            admin_py = "ADMIN_KEY = 'classified-value'\n"
+            demo_js = "alert('<script>xss</script>');\n"
+            poc_html = "<!doctype html><script>alert(1)</script>\n"
+            rules_yaml = "max_tris: 15000\nstrict: true\n"
+
+            for rel_p, text in (
+                ("Docs/skills/mesh-audit/scripts/audit.py", audit_py),
+                ("Docs/skills/mesh-audit/scripts/admin_only.py", admin_py),
+                ("Docs/skills/mesh-audit/scripts/demo.js", demo_js),
+                ("Docs/skills/mesh-audit/scripts/poc.html", poc_html),
+                ("Docs/skills/mesh-audit/references/rules.yaml", rules_yaml),
+            ):
+                st, up_body, _ = self._mcp(fx, "tools/call", {
+                    "name": "upload_asset",
+                    "arguments": {
+                        "path": rel_p,
+                        "base64Data": base64.b64encode(text.encode("utf-8")).decode("ascii"),
+                    },
+                }, token=admin_tok)
+                self.assertFalse(up_body["result"]["isError"], up_body)
+                up_res = up_body["result"]["structuredContent"]
+                self.assertIsNone(up_res["url"])  # NEVER served on /docs/!
+                self.assertTrue(up_res["isCode"])
+                self.assertIn("?download=1", up_res["downloadUrl"])
+
+            # F-09 MUST REMAIN UNBREAKABLE: /docs/ refuses ALL script/HTML files with 404!
+            for blocked_url in (
+                "/docs/Docs/skills/mesh-audit/scripts/audit.py",
+                "/docs/Docs/skills/mesh-audit/scripts/demo.js",
+                "/docs/Docs/skills/mesh-audit/scripts/poc.html",
+            ):
+                st, _, _ = fx.request("GET", blocked_url, cookies=admin_cookies)
+                self.assertEqual(st, 404, f"{blocked_url} must NEVER be served on /docs/")
+
+            # Hardened JSON snippet API (/api/snippets/file) with line slicing + CSP + nosniff
+            st, raw, hdrs = fx.request(
+                "GET", "/api/snippets/file?src=Docs/skills/mesh-audit/scripts/audit.py&lines=2-3",
+                cookies=editor_cookies,
+            )
+            self.assertEqual(st, 200, raw)
+            self.assertIn("application/json", _hdr(hdrs, "Content-Type") or "")
+            self.assertEqual(_hdr(hdrs, "X-Content-Type-Options"), "nosniff")
+            self.assertIn("sandbox", _hdr(hdrs, "Content-Security-Policy") or "")
+            snip = json.loads(raw)
+            self.assertEqual(snip["language"], "python")
+            self.assertEqual(snip["totalLines"], 4)
+            self.assertEqual(snip["startLine"], 2)
+            self.assertEqual(snip["endLine"], 3)
+            self.assertEqual(snip["content"], "def check():\n    return 'ok'")
+
+            # Section-ACL enforcement: editor cannot read admin_only.py via snippet, download, or MCP read_asset!
+            st, _, _ = fx.request(
+                "GET", "/api/snippets/file?src=Docs/skills/mesh-audit/scripts/admin_only.py",
+                cookies=editor_cookies,
+            )
+            self.assertEqual(st, 404)
+            st, _, _ = fx.request(
+                "GET", "/api/assets/Docs/skills/mesh-audit/scripts/admin_only.py?download=1",
+                cookies=editor_cookies,
+            )
+            self.assertEqual(st, 404)
+            st, r_deny, _ = self._mcp(fx, "tools/call", {
+                "name": "read_asset",
+                "arguments": {"path": "Docs/skills/mesh-audit/scripts/admin_only.py"},
+            }, token=editor_tok)
+            self.assertTrue(r_deny["result"]["isError"])
+
+            # Admin CAN read admin_only.py via snippet and MCP read_asset!
+            st, r_ok, _ = self._mcp(fx, "tools/call", {
+                "name": "read_asset",
+                "arguments": {"path": "Docs/skills/mesh-audit/scripts/admin_only.py"},
+            }, token=admin_tok)
+            self.assertFalse(r_ok["result"]["isError"], r_ok)
+            self.assertIn("ADMIN_KEY", r_ok["result"]["structuredContent"]["content"])
+            self.assertTrue(r_ok["result"]["structuredContent"]["untrustedDocumentContent"])
+
+            # Hardened raw file pull (?download=1) ALWAYS forces text/plain + attachment + nosniff + sandbox!
+            for fname, expected_text in (("demo.js", demo_js), ("poc.html", poc_html)):
+                st, raw, hdrs = fx.request(
+                    "GET", f"/api/assets/Docs/skills/mesh-audit/scripts/{fname}?download=1",
+                    headers={"Authorization": f"Bearer {admin_tok}"},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(raw.decode("utf-8"), expected_text)
+                self.assertEqual(_hdr(hdrs, "Content-Type"), "text/plain; charset=utf-8")
+                self.assertEqual(_hdr(hdrs, "X-Content-Type-Options"), "nosniff")
+                self.assertIn("attachment;", _hdr(hdrs, "Content-Disposition") or "")
+                self.assertIn(fname, _hdr(hdrs, "Content-Disposition") or "")
+                self.assertEqual(_hdr(hdrs, "Content-Security-Policy"), "default-src 'none'; sandbox")
+
+            # list_assets lists code assets cleanly with isCode=True and url=None
+            st, la_body, _ = self._mcp(fx, "tools/call", {
+                "name": "list_assets",
+                "arguments": {"path": "Docs/skills/mesh-audit", "recursive": True},
+            }, token=admin_tok)
+            self.assertFalse(la_body["result"]["isError"], la_body)
+            la_items = {it["path"]: it for it in la_body["result"]["structuredContent"]["items"]}
+            self.assertIn("Docs/skills/mesh-audit/scripts/audit.py", la_items)
+            self.assertTrue(la_items["Docs/skills/mesh-audit/scripts/audit.py"]["isCode"])
+            self.assertIsNone(la_items["Docs/skills/mesh-audit/scripts/audit.py"]["url"])
+
+            # Skill / folder .zip bundle download: admin gets everything, non-executable mode 0o644
+            st, zip_admin, hdrs = fx.request(
+                "GET", "/api/bundles/download?path=Docs/skills/mesh-audit",
+                headers={"Authorization": f"Bearer {admin_tok}"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(_hdr(hdrs, "Content-Type"), "application/zip")
+            self.assertIn('attachment; filename="mesh-audit.zip"', _hdr(hdrs, "Content-Disposition") or "")
+            self.assertEqual(_hdr(hdrs, "Content-Security-Policy"), "default-src 'none'; sandbox")
+            with zipfile.ZipFile(io.BytesIO(zip_admin), "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("mesh-audit/SKILL.md", names)
+                self.assertIn("mesh-audit/internal.md", names)
+                self.assertIn("mesh-audit/scripts/audit.py", names)
+                self.assertIn("mesh-audit/scripts/admin_only.py", names)
+                self.assertIn("mesh-audit/references/rules.yaml", names)
+                self.assertIn("ADMIN_ONLY_SECRET_CLAUSE", zf.read("mesh-audit/SKILL.md").decode("utf-8"))
+                # Verify every entry inside zip has non-executable 0o644 mode
+                for info in zf.infolist():
+                    mode = (info.external_attr >> 16) & 0o777
+                    self.assertEqual(mode, 0o644, f"{info.filename} mode {oct(mode)}")
+
+            # Editor downloads SAME bundle -> restricted section redacted, hidden doc & admin script omitted!
+            st, zip_ed, _ = fx.request(
+                "GET", "/api/bundles/download?path=Docs/skills/mesh-audit",
+                cookies=editor_cookies,
+            )
+            self.assertEqual(st, 200)
+            with zipfile.ZipFile(io.BytesIO(zip_ed), "r") as zf:
+                ed_names = set(zf.namelist())
+                self.assertIn("mesh-audit/SKILL.md", ed_names)
+                self.assertIn("mesh-audit/scripts/audit.py", ed_names)
+                self.assertIn("mesh-audit/references/rules.yaml", ed_names)
+                self.assertNotIn("mesh-audit/internal.md", ed_names)
+                self.assertNotIn("mesh-audit/scripts/admin_only.py", ed_names)
+                ed_skill = zf.read("mesh-audit/SKILL.md").decode("utf-8")
+                self.assertNotIn("ADMIN_ONLY_SECRET_CLAUSE", ed_skill)
+
+            # Audit log recorded bundle.download
+            audit_rows = [
+                json.loads(line)
+                for line in fx.audit_file.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(any(r.get("event") == "bundle.download" for r in audit_rows))
         finally:
             fx.close()
 

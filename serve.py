@@ -23,9 +23,11 @@ import mimetypes
 import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 import urllib.parse
+import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 import webdoc_access
@@ -64,6 +66,18 @@ ALLOWED_DOC_EXTS = frozenset({
     ".pdf", ".csv", ".json", ".xml", ".txt",
 })
 SANDBOXED_ASSET_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; sandbox"
+DOWNLOAD_SANDBOX_CSP = "default-src 'none'; sandbox"
+
+
+def _attachment_disposition(filename):
+    """Build a safe RFC 6266 + RFC 5987 Content-Disposition: attachment header."""
+    base = os.path.basename(str(filename or "file").replace("\\", "/"))
+    base = re.sub(r'[\x00-\x1f\x7f"\\;]', "_", base).strip() or "file"
+    ascii_name = re.sub(r"[^A-Za-z0-9._ -]", "_", base).strip() or "file"
+    utf8_quoted = urllib.parse.quote(base, safe="")
+    if ascii_name == base:
+        return 'attachment; filename="%s"' % ascii_name
+    return 'attachment; filename="%s"; filename*=UTF-8\'\'%s' % (ascii_name, utf8_quoted)
 
 # Runtime static allowlist for APP_DIR: blocks dev harnesses (when auth/https/readOnly),
 # TypeScript/Svelte sources, .bak files, .d.ts declarations, and dotfiles.
@@ -748,10 +762,15 @@ class DocHandler(BaseHTTPRequestHandler):
             match = re.match(r"/api/assets/(?!uploads(?:/|$))([^/]+)", path)
         source = match.group(1) if match else qs.get("source", [None])[0]
         if not source:
-            # Support ?doc=<source>/<path> (POST /api/images) and ?src=<source>/<path> (/api/data/*).
+            # Support ?doc=<source>/<path> (POST /api/images), ?src=<source>/<path>
+            # (/api/data/*, /api/snippets/*), and ?path=<source>[/<dir>] (/api/bundles/*).
             ref = qs.get("doc", [None])[0] or qs.get("src", [None])[0]
             if ref and "/" in str(ref).strip("/"):
                 source = str(ref).strip("/").split("/", 1)[0]
+            elif path.startswith("/api/bundles/"):
+                bref = (qs.get("path") or [None])[0]
+                if bref:
+                    source = str(bref).strip("/").split("/", 1)[0]
         self._explicit_project_request = bool(requested or source)
         owner = next((p for p in projects if any(s["name"] == source for s in p["sources"])), None)
         project = next((p for p in projects if p["name"] == requested), None) if requested else owner or projects[0]
@@ -819,26 +838,26 @@ class DocHandler(BaseHTTPRequestHandler):
     # request AND report that it did, in one statement. Without it a guard's
     # refusal is indistinguishable from its approval (both None) and the caller
     # carries on doing the thing it just refused.
-    def _send(self, status, body, ctype="application/octet-stream", extra=()):
+    def _send(self, status, body, ctype="application/octet-stream", extra=(), override_csp=None):
         if isinstance(body, str):
             body = body.encode("utf-8")
-        self._emit_headers(status, ctype, len(body), extra)
+        self._emit_headers(status, ctype, len(body), extra, override_csp=override_csp)
         if self.command != "HEAD":
             self.wfile.write(body)
         return True
 
-    def _json(self, status, obj, extra=()):
+    def _json(self, status, obj, extra=(), override_csp=None):
         body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         # gzip large index payloads (the whole-graph payload is multi-MB at scale)
         # when the client accepts it - stdlib gzip, no dependency.
         if len(body) > 1400 and "gzip" in (self.headers.get("Accept-Encoding") or ""):
             body = gzip.compress(body, 5)
             self._emit_headers(status, "application/json; charset=utf-8", len(body),
-                               list(extra) + [("Content-Encoding", "gzip")])
+                               list(extra) + [("Content-Encoding", "gzip")], override_csp=override_csp)
             if self.command != "HEAD":
                 self.wfile.write(body)
             return True
-        return self._send(status, body, "application/json; charset=utf-8", extra)
+        return self._send(status, body, "application/json; charset=utf-8", extra, override_csp=override_csp)
 
     def _send_static(self, status, body, ctype, extra=()):
         """Send bytes read off disk, gzipped when that is allowed AND worthwhile.
@@ -1098,7 +1117,7 @@ class DocHandler(BaseHTTPRequestHandler):
         return True
 
     def _assets_get(self, rest):
-        """GET/HEAD /api/assets/<source>/<rel> -> asset metadata & SHA-256."""
+        """GET/HEAD /api/assets/<source>/<rel>[?download=1] -> metadata JSON or safe attachment download."""
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         clean = rest.strip("/")
         src_name, _, rel = clean.partition("/")
@@ -1116,35 +1135,288 @@ class DocHandler(BaseHTTPRequestHandler):
         if not src or blocked_path(src, rel):
             return self._not_found()
         fspath = safe_join(src["path"], rel)
+        want_download = str((qs.get("download") or qs.get("raw") or [""])[0]).strip().lower() in ("1", "true", "yes")
         if not fspath or not os.path.isfile(fspath):
-            if self.command == "HEAD":
-                return self._send(404, b"", "application/json; charset=utf-8")
+            if self.command == "HEAD" or want_download:
+                return self._not_found()
             return self._json(200, {"exists": False, "path": src_name + "/" + rel})
         ext = os.path.splitext(fspath)[1].lower()
-        if ext == ".md" or ext not in ALLOWED_DOC_EXTS:
+        assets_cfg = self.config.get("assets") or webdoc_assets.parse_assets_config(None)
+        in_docs = (ext in ALLOWED_DOC_EXTS and ext != ".md")
+        in_code = webdoc_assets.is_code_ext(ext, assets_cfg)
+        if ext == ".md" or (not in_docs and not in_code):
             return self._not_found()
         if not self._asset_readable(src_name, rel):
+            return self._not_found()
+        if ext == ".xml" and not self._can_run_source(src_name) and want_download:
             return self._not_found()
         try:
             digest, size = webdoc_assets.sha256_file(fspath)
             mtime = int(os.path.getmtime(fspath))
         except OSError:
             return self._not_found()
-        url = "/docs/" + urllib.parse.quote(src_name) + "/" + "/".join(
-            urllib.parse.quote(seg) for seg in rel.split("/")
-        )
+        quoted_rel = "/".join(urllib.parse.quote(seg) for seg in rel.split("/"))
+        asset_id = src_name + "/" + rel
         extra = [("ETag", '"%s"' % digest), ("X-WebDoc-SHA256", digest)]
+
+        if want_download:
+            # Force non-executable Content-Type + attachment disposition + sandbox CSP + nosniff
+            # so browsers NEVER execute downloaded scripts, HTML, CSS, or SVG in this origin.
+            is_text = in_code or ext in webdoc_assets.TEXT_SNIPPET_DATA_EXTS
+            dl_ctype = "text/plain; charset=utf-8" if is_text else "application/octet-stream"
+            dl_extra = extra + [("Content-Disposition", _attachment_disposition(os.path.basename(fspath)))]
+            try:
+                fh = open(fspath, "rb")
+            except OSError:
+                return self._not_found()
+            try:
+                self._emit_headers(200, dl_ctype, size, extra=dl_extra, override_csp=DOWNLOAD_SANDBOX_CSP)
+                if self.command != "HEAD":
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            finally:
+                fh.close()
+            return True
+
+        url = ("/docs/" + urllib.parse.quote(src_name) + "/" + quoted_rel) if in_docs else None
+        download_url = "/api/assets/" + urllib.parse.quote(src_name) + "/" + quoted_rel + "?download=1"
+        is_snippet = webdoc_assets.is_snippet_readable_ext(ext, assets_cfg)
+        snippet_url = ("/api/snippets/file?src=" + urllib.parse.quote(asset_id, safe="/")) if is_snippet else None
+        out_ctype = "text/plain; charset=utf-8" if (in_code and not in_docs) else content_type(fspath)
         if self.command == "HEAD":
             return self._send(200, b"", "application/json; charset=utf-8", extra=extra)
         return self._json(200, {
             "exists": True,
-            "path": src_name + "/" + rel,
+            "path": asset_id,
             "size": size,
             "sha256": digest,
             "mtime": mtime,
-            "contentType": content_type(fspath),
+            "contentType": out_ctype,
             "url": url,
+            "downloadUrl": download_url,
+            **({"snippetUrl": snippet_url} if snippet_url else {}),
+            "isCode": in_code,
+            **({"language": webdoc_assets.language_for_ext(ext)} if is_snippet else {}),
         }, extra=extra)
+
+    def _snippets_get(self, rest):
+        """GET /api/snippets/file?src=<source>/<rel>[&lines=1-60] -> JSON read-only script/code snippet."""
+        action = rest.strip("/").split("/", 1)[0]
+        if action != "file":
+            return self._not_found()
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        identifier = str((qs.get("src") or [""])[0]).replace("\\", "/").strip().strip("/")
+        src_name, _, rel = identifier.partition("/")
+        if not src_name or not rel:
+            return self._json(400, {"error": "src must be '<source>/<relative-path>'"})
+        if not self._authenticate_asset_caller(
+            ("docs:read",), target_project=(qs.get("project") or [None])[0], source_hint=src_name, mutating=False
+        ):
+            return
+        if self._acl_blocked():
+            return self._not_ready()
+        if self.principal.token is not None and not self.principal.token.allows_path(src_name + "/" + rel):
+            return self._json(403, {"error": "token path restriction denies access"})
+        src = self._source(src_name)
+        if not src or blocked_path(src, rel):
+            return self._not_found()
+        fspath = safe_join(src["path"], rel)
+        if not fspath or not os.path.isfile(fspath):
+            return self._not_found()
+        ext = os.path.splitext(fspath)[1].lower()
+        assets_cfg = self.config.get("assets") or webdoc_assets.parse_assets_config(None)
+        if ext == ".md" or not webdoc_assets.is_snippet_readable_ext(ext, assets_cfg):
+            return self._not_found()
+        if not self._asset_readable(src_name, rel):
+            return self._not_found()
+        if ext == ".xml" and not self._can_run_source(src_name):
+            return self._not_found()
+        line_spec = (qs.get("lines") or [""])[0]
+        max_code = int(assets_cfg.get("maxCodeBytes", webdoc_assets.DEFAULT_MAX_CODE_BYTES))
+        data, err = webdoc_assets.read_utf8_snippet(fspath, max_code, line_spec=line_spec)
+        if err:
+            return self._json(err[0], {"error": err[1]}, override_csp=DOWNLOAD_SANDBOX_CSP)
+        etag = '"%s:%d-%d"' % (data["sha256"], data["startLine"], data["endLine"])
+        if self.headers.get("If-None-Match") == etag:
+            return self._send(304, b"", "application/json; charset=utf-8",
+                              extra=[("ETag", etag)], override_csp=DOWNLOAD_SANDBOX_CSP)
+        quoted_rel = "/".join(urllib.parse.quote(seg) for seg in rel.split("/"))
+        download_url = "/api/assets/" + urllib.parse.quote(src_name) + "/" + quoted_rel + "?download=1"
+        return self._json(200, {
+            "path": src_name + "/" + rel,
+            "filename": os.path.basename(fspath),
+            "extension": ext,
+            "language": webdoc_assets.language_for_ext(ext),
+            "size": data["size"],
+            "sha256": data["sha256"],
+            "totalLines": data["totalLines"],
+            "startLine": data["startLine"],
+            "endLine": data["endLine"],
+            "downloadUrl": download_url,
+            "content": data["content"],
+        }, extra=[("ETag", etag), ("X-WebDoc-SHA256", data["sha256"])], override_csp=DOWNLOAD_SANDBOX_CSP)
+
+    def _bundles_get(self, rest):
+        """GET /api/bundles/download?path=<source>[/<folder>] -> ACL-filtered .zip skill/folder bundle."""
+        action = rest.strip("/").split("/", 1)[0]
+        if action != "download":
+            return self._not_found()
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        raw_path = str((qs.get("path") or [""])[0]).replace("\\", "/").strip().strip("/")
+        if not raw_path:
+            return self._json(400, {"error": "path is required (e.g. '<source>/<folder>')"})
+        src_name, _, rel_dir = raw_path.partition("/")
+        rel_dir = rel_dir.strip("/")
+        if not src_name:
+            return self._json(400, {"error": "path must start with a source name"})
+        if not self._authenticate_asset_caller(
+            ("docs:read",), target_project=(qs.get("project") or [None])[0], source_hint=src_name, mutating=False
+        ):
+            return
+        if self._acl_blocked():
+            return self._not_ready()
+        src = self._source(src_name)
+        if not src:
+            return self._not_found()
+        if rel_dir and blocked_path(src, rel_dir):
+            return self._not_found()
+        folder_fs = safe_join(src["path"], rel_dir) if rel_dir else canonical_path(src["path"], os.path.abspath(src["path"]))
+        if not folder_fs or not os.path.isdir(folder_fs):
+            return self._not_found()
+
+        cfg_auth = self.config["auth"]
+        assets_cfg = self.config.get("assets") or webdoc_assets.parse_assets_config(None)
+        allowed_non_md = (ALLOWED_DOC_EXTS - {".md"}) | assets_cfg.get("codeExtensionsSet", frozenset())
+        max_files = int(assets_cfg.get("maxBundleFiles", webdoc_assets.DEFAULT_MAX_BUNDLE_FILES))
+        max_bytes = int(assets_cfg.get("maxBundleBytes", webdoc_assets.DEFAULT_MAX_BUNDLE_BYTES))
+        proj_name = self._project_name()
+        token = self.principal.token
+        bundle_name = os.path.basename(rel_dir) if rel_dir else src_name
+        safe_root = re.sub(r"[^A-Za-z0-9._-]+", "-", bundle_name).strip("-") or "bundle"
+
+        spool = tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024)
+        file_count = 0
+        total_raw = 0
+        try:
+            with zipfile.ZipFile(spool, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for dirpath, dirnames, filenames in os.walk(folder_fs, followlinks=False):
+                    dirnames.sort(key=str.lower)
+                    kept_dirs = []
+                    for d in dirnames:
+                        if d.startswith("."):
+                            continue
+                        sub_fs = os.path.join(dirpath, d)
+                        if os.path.islink(sub_fs):
+                            continue
+                        sub_rel = os.path.relpath(sub_fs, src["path"]).replace("\\", "/")
+                        if blocked_path(src, sub_rel) or not safe_join(src["path"], sub_rel):
+                            continue
+                        kept_dirs.append(d)
+                    dirnames[:] = kept_dirs
+
+                    for fn in sorted(filenames, key=str.lower):
+                        if fn.startswith("."):
+                            continue
+                        if fn in (self.TESTS_FILE, self.AUTO_FILE):
+                            continue
+                        full_fs = os.path.join(dirpath, fn)
+                        if os.path.islink(full_fs) or not os.path.isfile(full_fs):
+                            continue
+                        src_rel = os.path.relpath(full_fs, src["path"]).replace("\\", "/")
+                        if blocked_path(src, src_rel) or not safe_join(src["path"], src_rel):
+                            continue
+                        inner_rel = os.path.relpath(full_fs, folder_fs).replace("\\", "/")
+                        ext = os.path.splitext(fn)[1].lower()
+                        if ext in (".sqlite", ".sqlite-wal", ".sqlite-shm"):
+                            continue
+
+                        payload_bytes = None
+                        if ext == ".md":
+                            doc_id = self._doc_id_for(src, full_fs)
+                            if not self.gate.can_read(doc_id):
+                                continue
+                            if token is not None and not token.allows_path(doc_id):
+                                continue
+                            try:
+                                with open(full_fs, "rb") as fh:
+                                    raw = fh.read()
+                            except OSError:
+                                continue
+                            if cfg_auth.enabled:
+                                text = raw.decode("utf-8-sig", "replace")
+                                text = webdoc_access.neutralise_forged_notices(text)
+                                text, _n = webdoc_access.redact_sections(
+                                    cfg_auth, self.principal, text, doc_id=doc_id, project=proj_name
+                                )
+                                payload_bytes = text.encode("utf-8")
+                            else:
+                                payload_bytes = raw
+                        else:
+                            if ext not in allowed_non_md:
+                                continue
+                            if ext == ".xml" and not self._can_run_source(src_name):
+                                continue
+                            if token is not None and not token.allows_path(src_name + "/" + src_rel):
+                                continue
+                            if not self._asset_readable(src_name, src_rel):
+                                continue
+
+                        try:
+                            fsize = len(payload_bytes) if payload_bytes is not None else os.path.getsize(full_fs)
+                        except OSError:
+                            continue
+                        file_count += 1
+                        if file_count > max_files:
+                            return self._json(413, {"error": "bundle exceeds maxBundleFiles (%d files)" % max_files})
+                        total_raw += fsize
+                        if total_raw > max_bytes:
+                            return self._json(413, {"error": "bundle exceeds maxBundleBytes (%d bytes)" % max_bytes})
+
+                        arcname = safe_root + "/" + inner_rel
+                        zi = zipfile.ZipInfo(arcname)
+                        try:
+                            mt = time.gmtime(os.path.getmtime(full_fs))
+                            zi.date_time = (max(1980, mt.tm_year), mt.tm_mon, mt.tm_mday, mt.tm_hour, mt.tm_min, mt.tm_sec)
+                        except OSError:
+                            zi.date_time = (1980, 1, 1, 0, 0, 0)
+                        zi.compress_type = zipfile.ZIP_DEFLATED
+                        # Non-executable regular file mode (0o644) inside zip archive.
+                        zi.external_attr = (0o100644 & 0xFFFF) << 16
+                        if payload_bytes is not None:
+                            zf.writestr(zi, payload_bytes)
+                        else:
+                            with open(full_fs, "rb") as src_fh, zf.open(zi, "w") as dst_fh:
+                                while True:
+                                    chunk = src_fh.read(65536)
+                                    if not chunk:
+                                        break
+                                    dst_fh.write(chunk)
+
+            if file_count == 0:
+                return self._not_found()
+
+            spool.seek(0, os.SEEK_END)
+            zip_size = spool.tell()
+            spool.seek(0)
+            self._audit("bundle.download", resource=src_name + ("/" + rel_dir if rel_dir else ""),
+                        outcome="allow", detail={"files": file_count, "rawBytes": total_raw, "zipBytes": zip_size})
+            extra = [
+                ("Content-Disposition", _attachment_disposition(safe_root + ".zip")),
+                ("X-WebDoc-Bundle-Files", str(file_count)),
+            ]
+            self._emit_headers(200, "application/zip", zip_size, extra=extra, override_csp=DOWNLOAD_SANDBOX_CSP)
+            if self.command != "HEAD":
+                while True:
+                    chunk = spool.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            return True
+        finally:
+            spool.close()
 
     def _read_json(self, limit=MAX_JSON_BODY):
         raw = self._read_body(limit)
@@ -2837,6 +3109,10 @@ class DocHandler(BaseHTTPRequestHandler):
             return self._index_route(path[len("/api/index/"):])
         if path.startswith("/api/data/"):
             return self._data_get(path[len("/api/data/"):])
+        if path.startswith("/api/snippets/"):
+            return self._snippets_get(path[len("/api/snippets/"):])
+        if path.startswith("/api/bundles/"):
+            return self._bundles_get(path[len("/api/bundles/"):])
         if path.startswith("/api/assets/"):
             return self._assets_get(path[len("/api/assets/"):])
         if path.startswith("/api/history/"):

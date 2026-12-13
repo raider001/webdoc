@@ -4,6 +4,7 @@ import { widgetDefinition } from './widgets/registry.js';
 import { scrubRendered } from './blocks.js';
 import { widgetFingerprint } from './reader-fingerprint.js';
 import './widgets/collapse.js';
+import './widgets/code-snippet.js';
 import './widgets/live.js';
 import './widgets/live-table.js';
 import './widgets/panel.js';
