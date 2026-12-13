@@ -2,10 +2,10 @@
 
 import { M4, quatFromEulerXYZ, quatMul, quatNormalize } from './math.js';
 import type { Quat, Vec3 } from './math.js';
-import { defaultMaterial, evaluateAnimation, inspectRig } from './gltf.js';
+import { defaultMaterial, evaluateAnimation, inspectRig, packPunctualLights } from './gltf.js';
 import type { GlbMaterial, ParsedGlb, RigInfo } from './gltf.js';
 import type { ExternalTextures, ViewerScene } from './options.js';
-import { buildTerrainMesh, SCENE_IDS, SKY_FS, SKY_VS, TERRAIN_FS, TERRAIN_VS } from './scenes.js';
+import { buildTerrainMesh, getNoiseLutData, NOISE_LUT_SIZE, SCENE_IDS, SKY_FS, SKY_VS, TERRAIN_FS, TERRAIN_VS } from './scenes.js';
 
 function buildVertexShader(maxJoints: number): string {
   return `
@@ -114,7 +114,8 @@ const LINE_FS_GLSL = `
   }
 `;
 
-const FS_GLSL = `
+function buildFragmentShader(maxLights: number): string {
+  return `
   #ifdef GL_FRAGMENT_PRECISION_HIGH
   precision highp float;
   #else
@@ -133,6 +134,7 @@ const FS_GLSL = `
   uniform sampler2D uEmi;
   uniform sampler2D uTeamEmi;
   uniform sampler2D uShadowMap;
+  uniform sampler2D uNoiseTex;
 
   uniform vec4 uBaseColorFactor;
   uniform float uMetallicFactor;
@@ -156,6 +158,8 @@ const FS_GLSL = `
   uniform float uShowGrid;
   uniform float uScene;
   uniform float uTime;
+  uniform float uLightCount;
+  uniform vec4 uLightData[${maxLights * 4}];
 
   const float PI = 3.14159265359;
   const vec3 WORLD = vec3(0.022, 0.025, 0.030);
@@ -174,15 +178,14 @@ const FS_GLSL = `
     }
     float NoL = clamp(dot(N, L), 0.0, 1.0);
     float bias = max(0.0046 * (1.0 - NoL), 0.0018);
+    float r = SHADOW_TEXEL * 1.35;
+    float z = proj.z - bias;
     float vis = 0.0;
-    for (int ox = -1; ox <= 1; ox++) {
-      for (int oy = -1; oy <= 1; oy++) {
-        vec2 uv = proj.xy + vec2(float(ox), float(oy)) * SHADOW_TEXEL * 1.35;
-        float d = unpackDepth(texture2D(uShadowMap, uv));
-        vis += (proj.z - bias <= d) ? 1.0 : 0.0;
-      }
-    }
-    return vis / 9.0;
+    vis += (z <= unpackDepth(texture2D(uShadowMap, proj.xy + vec2(-0.942, -0.399) * r))) ? 0.25 : 0.0;
+    vis += (z <= unpackDepth(texture2D(uShadowMap, proj.xy + vec2( 0.945, -0.768) * r))) ? 0.25 : 0.0;
+    vis += (z <= unpackDepth(texture2D(uShadowMap, proj.xy + vec2(-0.094,  0.929) * r))) ? 0.25 : 0.0;
+    vis += (z <= unpackDepth(texture2D(uShadowMap, proj.xy + vec2( 0.344,  0.293) * r))) ? 0.25 : 0.0;
+    return vis;
   }
 
   vec3 agx(vec3 c) {
@@ -282,24 +285,101 @@ const FS_GLSL = `
     return crisp + gloss;
   }
 
-  float hash21m(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
+  float noise2m(vec2 p) {
+    return texture2D(uNoiseTex, p * 0.0625).r;
   }
 
-  float noise2m(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    return mix(
-      mix(hash21m(i), hash21m(i + vec2(1.0, 0.0)), f.x),
-      mix(hash21m(i + vec2(0.0, 1.0)), hash21m(i + vec2(1.0, 1.0)), f.x),
-      f.y
-    );
+  vec3 evalPunctualLights(
+    vec3 N, vec3 geomN, vec3 V, vec3 P,
+    vec3 alb, float rough, float metal, vec3 f0, float coat, float coatRough
+  ) {
+    if (uLightCount < 0.5) return vec3(0.0);
+    vec3 sum = vec3(0.0);
+    float NoV = abs(dot(N, V)) + 1e-5;
+    float alpha = max(rough * rough, 0.004);
+    for (int i = 0; i < ${maxLights}; i++) {
+      if (float(i) >= uLightCount) break;
+      vec4 v0 = uLightData[i * 4];
+      vec4 v1 = uLightData[i * 4 + 1];
+      vec4 v2 = uLightData[i * 4 + 2];
+      vec4 v3 = uLightData[i * 4 + 3];
+      vec3 L;
+      float dist = 10.0;
+      float atten = 1.0;
+      if (v2.w > 1.5) {
+        L = normalize(v0.xyz);
+      } else {
+        vec3 lv = v0.xyz - P;
+        float d2 = dot(lv, lv);
+        dist = sqrt(max(d2, 1e-6));
+        if (v0.w > 0.0 && dist >= v0.w) continue;
+        L = lv / dist;
+        float minD = max(v3.z, 0.04);
+        atten = 1.0 / max(d2, minD * minD);
+        if (v0.w > 0.0) {
+          float rr = dist / v0.w;
+          float r4 = rr * rr * rr * rr;
+          float win = clamp(1.0 - r4, 0.0, 1.0);
+          atten *= win * win;
+        }
+        if (v2.w > 0.5) {
+          float cd = dot(v2.xyz, -L);
+          float ang = clamp(cd * v3.x + v3.y, 0.0, 1.0);
+          atten *= ang * ang;
+        }
+      }
+      float NoL = clamp(dot(N, L), 0.0, 1.0);
+      if (NoL <= 0.0 || atten <= 1e-5) continue;
+      vec3 rad = v1.rgb * (v1.w * atten);
+      vec3 H = normalize(V + L);
+      float NoH = clamp(dot(N, H), 0.0, 1.0);
+      float LoH = clamp(dot(L, H), 0.0, 1.0);
+      float alphaP = clamp(alpha + v3.z * 0.75 / dist, 0.022, 1.0);
+      float a2 = alphaP * alphaP;
+      float f = (NoH * a2 - NoH) * NoH + 1.0;
+      float D = a2 / max(PI * f * f, 1e-6);
+      float Vis = 0.5 / max(NoL * sqrt(NoV * NoV * (1.0 - a2) + a2) + NoV * sqrt(NoL * NoL * (1.0 - a2) + a2), 1e-5);
+      vec3 F = F_Schlick(LoH, f0);
+      vec3 kd = (1.0 - F) * (1.0 - metal);
+      vec3 brdf = (kd * alb / PI + D * Vis * F) * NoL;
+      if (coat > 0.001) {
+        float cNoL = clamp(dot(geomN, L), 0.0, 1.0);
+        float cNoH = clamp(dot(geomN, H), 0.0, 1.0);
+        float ca = clamp(coatRough * coatRough + 0.12 / dist, 0.006, 1.0);
+        float ca2 = ca * ca;
+        float cf = (cNoH * ca2 - cNoH) * cNoH + 1.0;
+        float cD = ca2 / max(PI * cf * cf, 1e-6);
+        float cVis = 0.25 / max(LoH * LoH, 0.06);
+        float cF = F_Schlick(LoH, vec3(0.04)).x * coat;
+        brdf = brdf * (1.0 - cF) + vec3(cD * cVis * cF * cNoL);
+      }
+      sum += brdf * rad;
+    }
+    return sum;
   }
 
   vec3 sampleSceneIBL(vec3 R, float rough, float scene) {
+    if (scene > 5.5) {
+      // 6: Interior dark-room reflection probe (black open vault above so flat floors stay mirror-obsidian,
+      // with subtle grazing cyan console & 3200K amber horizon reflections on vertical/beveled hardware)
+      vec3 env = mix(vec3(0.008, 0.006, 0.004), vec3(0.004, 0.006, 0.010), smoothstep(-0.35, 0.55, R.y));
+      float horiz = exp(-abs(R.y) * mix(10.0, 2.5, rough));
+      env += vec3(0.06, 0.18, 0.28) * horiz * smoothstep(-0.2, 0.8, R.z);
+      env += vec3(0.18, 0.10, 0.03) * horiz * smoothstep(0.4, -0.6, R.z);
+      env += vec3(0.22, 0.26, 0.32) * studioPanel(R, vec3(-0.88,  0.18,  0.15), 0.10, rough);
+      env += vec3(0.22, 0.26, 0.32) * studioPanel(R, vec3( 0.88,  0.18,  0.15), 0.10, rough);
+      return env;
+    }
+    if (scene > 4.5) {
+      // 5: Ocean surface — sapphire maritime sky above + shimmering teal-blue sea bounce below + warm sun glare
+      vec3 env = mix(vec3(0.035, 0.115, 0.185), vec3(0.14, 0.38, 0.72), smoothstep(-0.22, 0.65, R.y));
+      float horizon = exp(-abs(R.y - 0.04) * mix(16.0, 2.2, rough));
+      env += vec3(0.96, 0.78, 0.56) * horizon * (1.0 - 0.44 * rough);
+      env += vec3(3.05, 2.55, 1.98) * studioPanel(R, vec3(-0.46, 0.34, 0.82), 0.08, rough);
+      env += vec3(0.88, 1.28, 1.72) * studioPanel(R, vec3( 0.72, 0.44, 0.52), 0.13, rough);
+      env += vec3(1.85, 1.70, 1.48) * studioPanel(R, vec3( 0.00, 0.42, -0.90), 0.10, rough);
+      return env;
+    }
     if (scene > 3.5) {
       // 4: Space — deep cosmos + crisp orbital sun + blue planetary earthshine from below
       vec3 env = mix(vec3(0.045, 0.125, 0.310), vec3(0.006, 0.010, 0.022), smoothstep(-0.55, 0.35, R.y));
@@ -396,6 +476,11 @@ const FS_GLSL = `
     float ao = mix(1.0, 0.12 + 0.88 * ormSample.r, uOcclusionStrength);
     float rough = clamp(ormSample.g * uRoughnessFactor, 0.06, 0.98);
     float metal = clamp(ormSample.b * uMetallicFactor, 0.0, 1.0);
+    if (uScene > 5.5 && uMode > 0.5 && uMode < 1.5) {
+      // Un-bake legacy unlit-viewer satin lift to restore true Cycles dark-obsidian titanium reflectance
+      baseCol = pow(max(baseCol, vec3(1e-6)), vec3(1.55));
+      if (metal > 0.08) metal = clamp(metal * 2.15, 0.0, 0.95);
+    }
 
     vec3 geomN = normalize(vNorm);
     if (!gl_FrontFacing) geomN = -geomN;
@@ -412,21 +497,35 @@ const FS_GLSL = `
 
     float NoV = max(dot(N, V), 1e-4);
     vec3 R = reflect(-V, N);
-    vec3 f0 = mix(vec3(uDielectricF0), baseCol, metal);
+    vec3 metalSpecCol = (uScene > 5.5) ? max(baseCol, vec3(0.036, 0.044, 0.055)) : baseCol;
+    vec3 f0 = mix(vec3(uDielectricF0), metalSpecCol, metal);
     float coat = clamp(uClearcoat, 0.0, 1.0);
     float coatRough = clamp(uClearcoatRoughness, 0.04, 1.0);
 
-    // Real-time PCF directional shadow from key light (uses geometric normal for bias stability)
-    float sh = sampleShadow(geomN, normalize(KEY - vWorldPos));
-    float keyShadow = mix(0.12, 1.0, sh);
+    // Real-time PCF directional shadow from key light (disabled in interior mode so roofs never self-shadow cabins)
+    float sh = uScene > 5.5 ? 1.0 : sampleShadow(geomN, normalize(KEY - vWorldPos));
+    float keyShadow = uScene > 5.5 ? 1.0 : mix(0.12, 1.0, sh);
 
-    // Scene-tuned 3-point lighting (strong shadowed key, subtle fill, crisp rim)
+    // Scene-tuned 3-point lighting + interior Hemisphere/Ambient + KHR_lights_punctual
     vec3 kCol = KEYC;
     vec3 fCol = FILC;
     vec3 rCol = RIMC;
     vec3 ambBot = vec3(0.022, 0.026, 0.032);
     vec3 ambTop = vec3(0.115, 0.125, 0.148);
-    if (uScene > 3.5) {
+    if (uScene > 5.5) {
+      // Interior: dark obsidian cabin floor + warm/cool architectural fill so localized punctual pools pop
+      kCol = vec3(0.96, 0.96, 1.00);
+      fCol = vec3(0.72, 0.86, 1.00);
+      rCol = vec3(1.00, 0.88, 0.72);
+      ambBot = vec3(0.010, 0.012, 0.016);
+      ambTop = vec3(0.026, 0.034, 0.046);
+    } else if (uScene > 4.5) {
+      kCol = vec3(1.08, 0.96, 0.82);
+      fCol = vec3(0.62, 0.86, 1.06);
+      rCol = vec3(1.00, 0.90, 0.78);
+      ambBot = vec3(0.055, 0.135, 0.195);
+      ambTop = vec3(0.140, 0.255, 0.420);
+    } else if (uScene > 3.5) {
       kCol = vec3(1.06, 1.00, 0.92);
       fCol = vec3(0.30, 0.56, 1.05);
       rCol = vec3(0.84, 0.92, 1.06);
@@ -452,9 +551,21 @@ const FS_GLSL = `
       ambTop = vec3(0.130, 0.220, 0.360);
     }
 
-    vec3 lo = areaLight(N, geomN, V, vWorldPos, KEY,  kCol, 2550.0, baseCol, rough, metal, f0, coat, coatRough) * keyShadow * (0.28 + 0.72 * ao)
-            + areaLight(N, geomN, V, vWorldPos, FILL, fCol,  560.0, baseCol, rough, metal, f0, coat, coatRough) * (0.22 + 0.78 * ao)
-            + areaLight(N, geomN, V, vWorldPos, RIM,  rCol, 1350.0, baseCol, rough, metal, f0, coat, coatRough) * (0.22 + 0.78 * ao);
+    float extScale = (uScene > 5.5) ? (uLightCount > 0.5 ? 0.035 : 0.08) : (uLightCount > 0.5 ? 0.55 : 1.0);
+    vec3 lo = (
+        areaLight(N, geomN, V, vWorldPos, KEY,  kCol, 2550.0, baseCol, rough, metal, f0, coat, coatRough) * keyShadow * (0.28 + 0.72 * ao)
+      + areaLight(N, geomN, V, vWorldPos, FILL, fCol,  560.0, baseCol, rough, metal, f0, coat, coatRough) * (0.22 + 0.78 * ao)
+      + areaLight(N, geomN, V, vWorldPos, RIM,  rCol, 1350.0, baseCol, rough, metal, f0, coat, coatRough) * (0.22 + 0.78 * ao)
+    ) * extScale
+      + evalPunctualLights(N, geomN, V, vWorldPos, baseCol, rough, metal, f0, coat, coatRough) * (0.26 + 0.74 * ao);
+    if (uScene > 5.5 && uLightCount < 0.5) {
+      // Built-in localized cabin rig for Cinema PBR / standalone interior models without KHR_lights_punctual
+      lo += areaLight(N, geomN, V, vWorldPos, vec3( 0.00, 1.15,  0.15), vec3(0.95, 0.96, 1.00), 18.0, baseCol, rough, metal, f0, coat, coatRough) * ao
+          + areaLight(N, geomN, V, vWorldPos, vec3( 0.00, 0.35,  0.25), vec3(1.00, 0.62, 0.14), 12.0, baseCol, rough, metal, f0, coat, coatRough) * ao
+          + areaLight(N, geomN, V, vWorldPos, vec3( 0.00, 0.55,  1.15), vec3(0.20, 0.76, 0.98), 14.0, baseCol, rough, metal, f0, coat, coatRough) * ao
+          + areaLight(N, geomN, V, vWorldPos, vec3(-1.15, 0.85, -0.20), vec3(1.00, 0.90, 0.76), 14.0, baseCol, rough, metal, f0, coat, coatRough) * ao
+          + areaLight(N, geomN, V, vWorldPos, vec3( 1.15, 0.85, -0.20), vec3(1.00, 0.90, 0.76), 14.0, baseCol, rough, metal, f0, coat, coatRough) * ao;
+    }
 
     // Procedural Scene IBL (deep ambient + shadow-aware glossy/metallic reflections + optional clearcoat)
     vec3 ambIrrad = mix(ambBot, ambTop, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
@@ -478,9 +589,12 @@ const FS_GLSL = `
       ibl += vec3(0.14, 0.52, 0.58) * baseCol * caust * 0.55;
     }
 
-    // Calibrated emissive (preserves deep fiery furnace-orange / rich sapphire-cyan under AgX Punchy)
+    // Calibrated emissive (supports AgX-calibrated 1.35-2.4 console HUDs without blowout; suppresses legacy 0.55 grey ambient hack in interior mode)
     vec3 emiSample = pow(max(texture2D(uEmi, vUV).rgb, vec3(0.0)), vec3(2.2));
-    vec3 emi = emiSample * uEmissiveFactor * min(uEmissiveStrength, 1.65);
+    float emiBoost = uScene > 5.5 ? 1.95 : 1.0;
+    vec3 emi = (uScene > 5.5 && uMode > 0.5 && uMode < 1.5)
+      ? vec3(0.0)
+      : (emiSample * uEmissiveFactor * min(uEmissiveStrength, 2.80) * emiBoost);
     if (uHasTeamEmi > 0.5 && teamEmiSample.g > 0.01) {
       float em = teamEmiSample.g;
       vec3 eCol = mix(vec3(0.92, 0.22, 0.05), vec3(1.0, 0.58, 0.20), clamp(em * 1.4, 0.0, 1.0));
@@ -490,6 +604,7 @@ const FS_GLSL = `
     gl_FragColor = vec4(agx((ibl + lo) * 0.94 + emi), alpha);
   }
 `;
+}
 
 interface GpuPrimitive {
   vbo: WebGLBuffer;
@@ -509,6 +624,12 @@ interface GpuScene {
   normScale: number;
   rootOffset: Vec3;
   targetY: number;
+  cachedPoseSig: string;
+  cachedRootBase: Float32Array | null;
+  cachedModelMats: Float32Array[];
+  cachedWorldMats: Float32Array[];
+  cachedNormalMats: Float32Array[];
+  cachedLightCount: number;
 }
 
 interface ExternalTexSet {
@@ -544,6 +665,7 @@ async function decodeImageSource(bytes: Uint8Array, mimeType: string): Promise<T
 }
 
 export class StudioRenderer {
+  public readonly backendName: 'WebGL' | 'WebGPU' = 'WebGL';
   private readonly canvas: HTMLCanvasElement;
   private readonly gl: WebGLRenderingContext;
   private readonly prog: WebGLProgram;
@@ -556,7 +678,9 @@ export class StudioRenderer {
   private readonly maxAniso: number;
   private readonly hasUint32: boolean;
   private readonly maxJoints: number;
+  private readonly maxLights: number;
   private readonly jointBuf: Float32Array;
+  private readonly lightBuf: Float32Array;
 
   private readonly attr: { pos: number; norm: number; tan: number; uv: number; joints: number; weights: number };
   private readonly uni: Record<string, WebGLUniformLocation | null> = {};
@@ -574,13 +698,15 @@ export class StudioRenderer {
   private readonly skyVbo: WebGLBuffer;
   private readonly terrainAttr: { pos: number; norm: number; uv: number };
   private readonly terrainUni: Record<string, WebGLUniformLocation | null> = {};
-  private readonly terrainCache = new Map<'ground' | 'seabed', { vbo: WebGLBuffer; ibo: WebGLBuffer; count: number }>();
+  private readonly terrainCache = new Map<'ground' | 'seabed' | 'ocean', { vbo: WebGLBuffer; ibo: WebGLBuffer; count: number }>();
 
   private readonly fallbackWhite: WebGLTexture;
   private readonly fallbackNormal: WebGLTexture;
   private readonly fallbackBlack: WebGLTexture;
+  private readonly noiseTex: WebGLTexture;
   private readonly floorVbo: WebGLBuffer;
   private readonly floorIbo: WebGLBuffer;
+  private lastShadowSig = '';
 
   private scene: GpuScene | null = null;
   private externalTex: ExternalTexSet = {};
@@ -616,6 +742,7 @@ export class StudioRenderer {
   public showBones = false;
   public onFrameTick?: (timeSec: number, durationSec: number) => void;
   private readonly boneOverrides = new Map<string, [number, number, number]>();
+  private readonly turretOverrides = new Map<string, { yawDeg: number; pitchDeg: number }>();
 
   private animTime = 0;
   private sceneTime = 0;
@@ -623,7 +750,10 @@ export class StudioRenderer {
   private spinAngleRad = 0;
   private lastFrameMs = 0;
   private rafId = 0;
+  private wheelIdleTimer = 0;
+  private wheelZooming = false;
   private isVisible = true;
+  private pendingVisibleRender = false;
   private isRunning = false;
 
   // Pointer interaction
@@ -656,8 +786,9 @@ export class StudioRenderer {
     },
   ) {
     this.canvas = canvas;
-    const gl = canvas.getContext('webgl', { antialias: true, alpha: false })
-      || (canvas.getContext('experimental-webgl') as WebGLRenderingContext | null);
+    const ctxAttrs: WebGLContextAttributes = { antialias: true, alpha: false, powerPreference: 'high-performance' };
+    const gl = canvas.getContext('webgl', ctxAttrs)
+      || (canvas.getContext('experimental-webgl', ctxAttrs) as WebGLRenderingContext | null);
     if (!gl) throw new Error('WebGL is not available in this browser');
     this.gl = gl;
 
@@ -673,7 +804,11 @@ export class StudioRenderer {
     this.maxJoints = Math.min(64, Math.max(16, Math.floor((maxVertVecs - 20) / 3)));
     this.jointBuf = new Float32Array(this.maxJoints * 12);
 
-    this.prog = this.buildProgram(buildVertexShader(this.maxJoints), FS_GLSL);
+    const maxFragVecs = (gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS) as number) || 224;
+    this.maxLights = Math.min(16, Math.max(8, Math.floor((maxFragVecs - 48) / 4)));
+    this.lightBuf = new Float32Array(this.maxLights * 16);
+
+    this.prog = this.buildProgram(buildVertexShader(this.maxJoints), buildFragmentShader(this.maxLights));
     this.shadowProg = this.buildProgram(buildShadowVertexShader(this.maxJoints), SHADOW_FS_GLSL);
     this.lineProg = this.buildProgram(LINE_VS_GLSL, LINE_FS_GLSL);
     this.skyProg = this.buildProgram(SKY_VS, SKY_FS);
@@ -690,12 +825,13 @@ export class StudioRenderer {
     };
     const uniformNames = [
       'uMVP', 'uModel', 'uLightVP', 'uNormalMat', 'uHasSkin', 'uJointRows',
-      'uAlb', 'uOrm', 'uNrm', 'uEmi', 'uTeamEmi', 'uShadowMap',
+      'uAlb', 'uOrm', 'uNrm', 'uEmi', 'uTeamEmi', 'uShadowMap', 'uNoiseTex',
       'uBaseColorFactor', 'uMetallicFactor', 'uRoughnessFactor',
       'uEmissiveFactor', 'uEmissiveStrength', 'uNormalScale', 'uOcclusionStrength',
       'uClearcoat', 'uClearcoatRoughness', 'uDielectricF0',
       'uHasNormalMap', 'uHasTeamEmi', 'uHasShadow', 'uAlphaCutoff',
       'uCamPos', 'uTeamCol', 'uMode', 'uShadowR', 'uShowGrid', 'uScene', 'uTime',
+      'uLightCount', 'uLightData',
     ];
     for (const k of uniformNames) this.uni[k] = gl.getUniformLocation(this.prog, k);
 
@@ -748,7 +884,7 @@ export class StudioRenderer {
     this.lineVbo = gl.createBuffer()!;
 
     this.skyAttrPos = gl.getAttribLocation(this.skyProg, 'aPos');
-    for (const k of ['uCamRight', 'uCamUp', 'uCamFwd', 'uTanHalfFov', 'uAspect', 'uScene', 'uTime']) {
+    for (const k of ['uNoiseTex', 'uCamRight', 'uCamUp', 'uCamFwd', 'uTanHalfFov', 'uAspect', 'uScene', 'uTime']) {
       this.skyUni[k] = gl.getUniformLocation(this.skyProg, k);
     }
     this.skyVbo = gl.createBuffer()!;
@@ -760,13 +896,23 @@ export class StudioRenderer {
       norm: gl.getAttribLocation(this.terrainProg, 'aNorm'),
       uv: gl.getAttribLocation(this.terrainProg, 'aUV'),
     };
-    for (const k of ['uMVP', 'uLightVP', 'uShadowMap', 'uHasShadow', 'uCamPos', 'uScene', 'uTime', 'uShadowR']) {
+    for (const k of ['uMVP', 'uLightVP', 'uShadowMap', 'uNoiseTex', 'uHasShadow', 'uCamPos', 'uScene', 'uTime', 'uShadowR']) {
       this.terrainUni[k] = gl.getUniformLocation(this.terrainProg, k);
     }
 
     this.fallbackWhite = this.createSolidTex(255, 255, 255, 255);
     this.fallbackNormal = this.createSolidTex(128, 128, 255, 255);
     this.fallbackBlack = this.createSolidTex(0, 0, 0, 255);
+
+    const nTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, nTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, NOISE_LUT_SIZE, NOISE_LUT_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, getNoiseLutData());
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    this.noiseTex = nTex;
 
     const floorVerts = new Float32Array([
       -95, 0, -95,  0, 1, 0,  1, 0, 0, 1,  0, 0,
@@ -810,9 +956,10 @@ export class StudioRenderer {
       this.lastY = e.clientY;
       if (this.dragMode === 'orbit') {
         this.yaw -= dx * 0.0075;
-        this.pitch = Math.max(0.04, Math.min(1.48, this.pitch + dy * 0.0075));
+        const minPitch = (this.sceneType === 'ground' || this.sceneType === 'ocean' || this.sceneType === 'seabed') ? 0.04 : -0.55;
+        this.pitch = Math.max(minPitch, Math.min(1.48, this.pitch + dy * 0.0075));
       } else {
-        const panScale = this.distance * 0.0014;
+        const panScale = Math.max(0.4, this.distance) * 0.0014;
         const cosY = Math.cos(this.yaw), sinY = Math.sin(this.yaw);
         this.panOffset[0] -= dx * cosY * panScale;
         this.panOffset[2] += dx * sinY * panScale;
@@ -821,13 +968,23 @@ export class StudioRenderer {
       this.requestSingleRender();
     };
     this.onPointerUp = () => {
+      const wasDragging = this.dragMode !== 'none';
       this.dragMode = 'none';
       canvas.style.cursor = 'grab';
+      // Restore full crisp idle DPR (up to 2.0) when camera drag finishes
+      if (wasDragging) this.requestSingleRender();
     };
     this.onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const factor = Math.exp(e.deltaY * 0.0012);
-      this.distance = Math.max(1.2, Math.min(28.0, this.distance * factor));
+      this.distance = Math.max(0.15, Math.min(28.0, this.distance * factor));
+      this.wheelZooming = true;
+      if (this.wheelIdleTimer) clearTimeout(this.wheelIdleTimer);
+      this.wheelIdleTimer = window.setTimeout(() => {
+        this.wheelIdleTimer = 0;
+        this.wheelZooming = false;
+        this.requestSingleRender();
+      }, 140);
       this.requestSingleRender();
     };
     this.onDblClick = () => this.resetCamera();
@@ -841,14 +998,32 @@ export class StudioRenderer {
     canvas.addEventListener('dblclick', this.onDblClick);
     canvas.addEventListener('contextmenu', this.onContextMenu);
 
-    this.onVisChange = () => this.syncLoop();
+    this.onVisChange = () => {
+      this.syncLoop();
+      if (typeof document !== 'undefined' && !document.hidden && this.pendingVisibleRender) {
+        this.requestSingleRender();
+      }
+    };
     document.addEventListener('visibilitychange', this.onVisChange);
 
     if (typeof IntersectionObserver !== 'undefined') {
+      if (typeof window !== 'undefined') {
+        const rect = canvas.getBoundingClientRect();
+        if (rect.height > 0) {
+          const vh = window.innerHeight || 900;
+          this.isVisible = rect.bottom >= -200 && rect.top <= vh + 200;
+        }
+      }
       this.io = new IntersectionObserver(entries => {
-        this.isVisible = entries[0]?.isIntersecting ?? true;
+        const vis = entries[0]?.isIntersecting ?? true;
+        const becameVisible = vis && !this.isVisible;
+        this.isVisible = vis;
         this.syncLoop();
-      }, { threshold: 0.02 });
+        if (becameVisible && (this.pendingVisibleRender || this.scene)) {
+          this.pendingVisibleRender = false;
+          this.requestSingleRender();
+        }
+      }, { rootMargin: '200px 0px', threshold: 0.01 });
       this.io.observe(canvas);
     }
     if (typeof ResizeObserver !== 'undefined') {
@@ -1056,7 +1231,22 @@ export class StudioRenderer {
       this.activeClipIndex = 0;
     }
 
-    this.scene = { parsed, rig, meshes, textures, normScale, rootOffset, targetY };
+    this.scene = {
+      parsed,
+      rig,
+      meshes,
+      textures,
+      normScale,
+      rootOffset,
+      targetY,
+      cachedPoseSig: '',
+      cachedRootBase: null,
+      cachedModelMats: [],
+      cachedWorldMats: [],
+      cachedNormalMats: [],
+      cachedLightCount: 0,
+    };
+    this.lastShadowSig = '';
     if (!preserveCamera) {
       this.distance = this.initDistanceOverride ?? this.autoDistance;
       this.panOffset = [0, 0, 0];
@@ -1123,6 +1313,24 @@ export class StudioRenderer {
     return this.boneOverrides.get(boneName) || [0, 0, 0];
   }
 
+  public getTurretOverride(turretId: string): { yawDeg: number; pitchDeg: number } {
+    return this.turretOverrides.get(turretId) || { yawDeg: 0, pitchDeg: 0 };
+  }
+
+  public setTurretYaw(turretId: string, yawDeg: number): void {
+    const cur = this.turretOverrides.get(turretId) || { yawDeg: 0, pitchDeg: 0 };
+    cur.yawDeg = yawDeg;
+    this.turretOverrides.set(turretId, cur);
+    this.requestSingleRender();
+  }
+
+  public setTurretPitch(turretId: string, pitchDeg: number): void {
+    const cur = this.turretOverrides.get(turretId) || { yawDeg: 0, pitchDeg: 0 };
+    cur.pitchDeg = pitchDeg;
+    this.turretOverrides.set(turretId, cur);
+    this.requestSingleRender();
+  }
+
   public resetRigPose(): void {
     this.turretYawDeg = 0;
     this.gunPitchDeg = 0;
@@ -1132,17 +1340,21 @@ export class StudioRenderer {
     this.sweepTime = 0;
     this.spinAngleRad = 0;
     this.boneOverrides.clear();
+    this.turretOverrides.clear();
     this.syncLoop();
     this.requestSingleRender();
   }
 
   public setSceneType(scene: ViewerScene): void {
     this.sceneType = scene;
+    if (scene === 'ground' || scene === 'ocean' || scene === 'seabed') {
+      this.pitch = Math.max(0.04, this.pitch);
+    }
     this.syncLoop();
     this.requestSingleRender();
   }
 
-  private getTerrainGpu(kind: 'ground' | 'seabed'): { vbo: WebGLBuffer; ibo: WebGLBuffer; count: number } {
+  private getTerrainGpu(kind: 'ground' | 'seabed' | 'ocean'): { vbo: WebGLBuffer; ibo: WebGLBuffer; count: number } {
     const cached = this.terrainCache.get(kind);
     if (cached) return cached;
     const geom = buildTerrainMesh(kind);
@@ -1162,7 +1374,7 @@ export class StudioRenderer {
     if (this.destroyed) return;
     const hidden = typeof document !== 'undefined' && document.hidden;
     const clipPlaying = this.animate && this.activeClipIndex >= 0 && this.hasAnimations();
-    const animatedBackdrop = this.sceneType === 'seabed' || this.sceneType === 'sky';
+    const animatedBackdrop = this.sceneType === 'seabed' || this.sceneType === 'sky' || this.sceneType === 'ocean';
     const needsAnim = Boolean(this.scene) && (
       this.autoRotate || clipPlaying || this.aimSweep || this.barrelSpin || animatedBackdrop
     );
@@ -1179,6 +1391,11 @@ export class StudioRenderer {
 
   public requestSingleRender(): void {
     if (this.destroyed || this.isRunning) return;
+    const hidden = typeof document !== 'undefined' && document.hidden;
+    if (!this.isVisible || hidden) {
+      this.pendingVisibleRender = true;
+      return;
+    }
     if (this.rafId) return;
     this.rafId = requestAnimationFrame(now => {
       this.rafId = 0;
@@ -1210,6 +1427,7 @@ export class StudioRenderer {
     count: number,
     indexType: number,
     model: Float32Array,
+    normalMat: Float32Array,
     vp: Float32Array,
   ): void {
     const gl = this.gl;
@@ -1232,7 +1450,7 @@ export class StudioRenderer {
 
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
     gl.uniformMatrix4fv(this.uni.uModel, false, model);
-    gl.uniformMatrix3fv(this.uni.uNormalMat, false, M4.normalMat3(model));
+    gl.uniformMatrix3fv(this.uni.uNormalMat, false, normalMat);
     gl.uniformMatrix4fv(this.uni.uMVP, false, M4.mul(vp, model));
     gl.drawElements(gl.TRIANGLES, count, indexType, 0);
   }
@@ -1380,7 +1598,9 @@ export class StudioRenderer {
   private renderFrame(_now: number, dt: number): void {
     if (this.destroyed) return;
     const gl = this.gl;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // Dynamic DPR cap: 1.5 during active camera orbit/pan/wheel drag, full 2.0 on idle settle
+    const maxDpr = (this.dragMode !== 'none' || this.wheelZooming) ? 1.5 : 2.0;
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
     const w = Math.max(1, Math.round(this.canvas.clientWidth * dpr));
     const h = Math.max(1, Math.round(this.canvas.clientHeight * dpr));
     if (this.canvas.width !== w || this.canvas.height !== h) {
@@ -1416,7 +1636,7 @@ export class StudioRenderer {
       target[1] + Math.sin(this.pitch) * this.distance,
       target[2] + Math.cos(this.yaw) * Math.cos(this.pitch) * this.distance,
     ];
-    const vp = M4.mul(M4.persp(0.56, w / h, 0.05, 180.0), M4.lookAt(eye, target, [0, 1, 0]));
+    const vp = M4.mul(M4.persp(0.56, w / h, 0.02, 180.0), M4.lookAt(eye, target, [0, 1, 0]));
     const lightVP = M4.mul(
       M4.ortho(-4.2, 4.2, -4.2, 4.2, 1.5, 24.0),
       M4.lookAt([-5.5, 8.8, 8.2], [0, baseTargetY * 0.65, 0], [0, 1, 0]),
@@ -1425,95 +1645,338 @@ export class StudioRenderer {
     let rootBase: Float32Array | null = null;
     let modelMats: Float32Array[] = [];
     let worldMats: Float32Array[] = [];
+    let normalMats: Float32Array[] = [];
+    let rootNormalMat: Float32Array = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    const isInterior = this.sceneType === 'interior';
+    const useShadow = Boolean(!isInterior && this.scene && this.shadowReady && this.shadowTex);
 
     if (this.scene) {
       const { parsed, rig, meshes, normScale, rootOffset } = this.scene;
-      const poses = activeClip ? evaluateAnimation(activeClip, this.animTime) : null;
-
       if (activeClip && this.onFrameTick) {
         const dur = activeClip.duration;
         const wrapped = dur > 0 ? ((this.animTime % dur) + dur) % dur : 0;
         this.onFrameTick(wrapped, dur);
       }
 
-      rootBase = M4.mul(
-        M4.scale(normScale, normScale, normScale),
-        M4.trans(rootOffset[0], rootOffset[1], rootOffset[2]),
-      );
+      const animPart = activeClip ? this.animTime.toFixed(3) : 'static';
+      const oceanPart = this.sceneType === 'ocean' ? this.sceneTime.toFixed(2) : '0';
+      const rigPart = `${this.turretYawDeg},${this.gunPitchDeg},${this.steerDeg},${this.aimSweep ? this.sweepTime.toFixed(3) : 0},${this.barrelSpin ? this.spinAngleRad.toFixed(2) : 0},${this.boneOverrides.size},${this.turretOverrides.size}`;
+      const poseSig = `${this.activeClipIndex}|${animPart}|${oceanPart}|${rigPart}`;
+      const forcePoseUpdate = this.boneOverrides.size > 0 || this.turretOverrides.size > 0;
 
-      const DEG = Math.PI / 180;
-      const effYawRad = (this.turretYawDeg + (this.aimSweep ? 75.0 * Math.sin(this.sweepTime * 1.15) : 0)) * DEG;
-      const effPitchRad = (this.gunPitchDeg + (this.aimSweep ? 8.0 + 18.0 * Math.sin(this.sweepTime * 1.85) : 0)) * DEG;
-      const steerRad = this.steerDeg * DEG;
-
-      const turretSet = rig.turretYawNodes.length ? new Set(rig.turretYawNodes) : null;
-      const pitchSet = rig.gunPitchNodes.length ? new Set(rig.gunPitchNodes) : null;
-      const waistSet = rig.waistNodes.length ? new Set(rig.waistNodes) : null;
-      const steerFSet = rig.steerFrontNodes.length ? new Set(rig.steerFrontNodes) : null;
-      const steerMSet = rig.steerMidNodes.length ? new Set(rig.steerMidNodes) : null;
-      const spinSet = rig.spinNodes.length ? new Set(rig.spinNodes) : null;
-
-      // Pass 1: Compute full model-space & studio-world transforms for ALL nodes (joints + meshes)
-      modelMats = new Array(parsed.nodes.length);
-      worldMats = new Array(parsed.nodes.length);
-
-      for (let i = 0; i < parsed.nodes.length; i++) {
-        const nd = parsed.nodes[i];
-        const pose = poses?.get(nd.nodeIndex);
-
-        let ox = 0, oy = 0, oz = 0;
-        if (turretSet?.has(nd.nodeIndex)) oy += effYawRad;
-        if (pitchSet?.has(nd.nodeIndex)) ox -= effPitchRad; // negative local X elevates +Z barrel UP
-        if (waistSet?.has(nd.nodeIndex) || steerFSet?.has(nd.nodeIndex)) oy += steerRad;
-        if (steerMSet?.has(nd.nodeIndex)) oy += steerRad * 0.45;
-        if (this.barrelSpin && spinSet?.has(nd.nodeIndex)) oz += this.spinAngleRad;
-        const manual = this.boneOverrides.get(nd.name);
-        if (manual) {
-          ox += manual[0] * DEG;
-          oy += manual[1] * DEG;
-          oz += manual[2] * DEG;
-        }
-
-        const hasOverride = ox !== 0 || oy !== 0 || oz !== 0;
-        let loc: Float32Array;
-        if (!pose && !hasOverride && nd.matrix) {
-          loc = nd.matrix;
+      // Static matrix & light freezing: only recompute node hierarchy when pose or ocean heave changes!
+      if (poseSig === this.scene.cachedPoseSig && !forcePoseUpdate && this.scene.cachedRootBase) {
+        rootBase = this.scene.cachedRootBase;
+        modelMats = this.scene.cachedModelMats;
+        worldMats = this.scene.cachedWorldMats;
+        normalMats = this.scene.cachedNormalMats;
+        rootNormalMat = M4.normalMat3(rootBase);
+      } else {
+        const poses = activeClip ? evaluateAnimation(activeClip, this.animTime) : null;
+        let oceanRoot: Float32Array;
+        if (this.sceneType === 'ocean') {
+          const t = this.sceneTime;
+          const draftY = -0.22 + Math.sin(t * 1.45) * 0.042;
+          const rollZ = Math.sin(t * 1.15) * 0.030;
+          const pitchX = Math.cos(t * 1.35) * 0.022;
+          oceanRoot = M4.mul(M4.trans(0, draftY, 0), M4.mul(M4.rotZ(rollZ), M4.rotX(pitchX)));
         } else {
-          const baseR: Quat = pose?.rotation || nd.rotation;
-          const rot: Quat = hasOverride ? quatNormalize(quatMul(baseR, quatFromEulerXYZ(ox, oy, oz))) : baseR;
-          loc = M4.trs(pose?.translation || nd.translation, rot, pose?.scale || nd.scale);
+          oceanRoot = M4.ident();
         }
 
-        modelMats[i] = nd.parent < 0 ? loc : M4.mul(modelMats[nd.parent], loc);
-        worldMats[i] = M4.mul(rootBase, modelMats[i]);
+        rootBase = M4.mul(
+          oceanRoot,
+          M4.mul(M4.scale(normScale, normScale, normScale), M4.trans(rootOffset[0], rootOffset[1], rootOffset[2])),
+        );
+        rootNormalMat = M4.normalMat3(rootBase);
+
+        const DEG = Math.PI / 180;
+        const steerRad = this.steerDeg * DEG;
+        const nodeYawRad = new Map<number, number>();
+        const nodePitchRad = new Map<number, number>();
+        if (rig.turretGroups.length > 1) {
+          for (let gi = 0; gi < rig.turretGroups.length; gi++) {
+            const grp = rig.turretGroups[gi];
+            const ov = this.turretOverrides.get(grp.id);
+            const sweepYaw = this.aimSweep ? 75.0 * Math.sin(this.sweepTime * (1.1 + gi * 0.33) + gi * 1.65) : 0;
+            const sweepPitch = this.aimSweep ? 8.0 + 16.0 * Math.sin(this.sweepTime * (1.75 + gi * 0.37) + gi * 1.1) : 0;
+            const yRad = ((ov?.yawDeg ?? 0) + sweepYaw) * DEG;
+            const pRad = ((ov?.pitchDeg ?? 0) + sweepPitch) * DEG;
+            if (grp.yawNode >= 0) nodeYawRad.set(grp.yawNode, yRad);
+
+            const yawPos = grp.yawNode >= 0 ? parsed.nodeIndexToPos.get(grp.yawNode) : undefined;
+            const yawHasFlip = yawPos !== undefined && Math.abs(parsed.nodes[yawPos].rotation[1]) >= 0.5;
+            for (const pNode of grp.pitchNodes) {
+              const pPos = parsed.nodeIndexToPos.get(pNode);
+              const pitchHasFlip = pPos !== undefined && Math.abs(parsed.nodes[pPos].rotation[1]) >= 0.5;
+              const sign = grp.isAft && !yawHasFlip && !pitchHasFlip ? -1 : 1;
+              nodePitchRad.set(pNode, pRad * sign);
+            }
+          }
+        } else {
+          const effYawRad = (this.turretYawDeg + (this.aimSweep ? 75.0 * Math.sin(this.sweepTime * 1.15) : 0)) * DEG;
+          const effPitchRad = (this.gunPitchDeg + (this.aimSweep ? 8.0 + 18.0 * Math.sin(this.sweepTime * 1.85) : 0)) * DEG;
+          for (const n of rig.turretYawNodes) nodeYawRad.set(n, effYawRad);
+          for (const n of rig.gunPitchNodes) nodePitchRad.set(n, effPitchRad);
+        }
+
+        const waistSet = rig.waistNodes.length ? new Set(rig.waistNodes) : null;
+        const steerFSet = rig.steerFrontNodes.length ? new Set(rig.steerFrontNodes) : null;
+        const steerMSet = rig.steerMidNodes.length ? new Set(rig.steerMidNodes) : null;
+        const spinSet = rig.spinNodes.length ? new Set(rig.spinNodes) : null;
+
+        modelMats = new Array(parsed.nodes.length);
+        worldMats = new Array(parsed.nodes.length);
+        normalMats = new Array(parsed.nodes.length);
+
+        for (let i = 0; i < parsed.nodes.length; i++) {
+          const nd = parsed.nodes[i];
+          const pose = poses?.get(nd.nodeIndex);
+          let ox = 0, oy = 0, oz = 0;
+          const tYaw = nodeYawRad.get(nd.nodeIndex);
+          if (tYaw !== undefined) oy += tYaw;
+          const tPitch = nodePitchRad.get(nd.nodeIndex);
+          if (tPitch !== undefined) ox -= tPitch;
+          if (waistSet?.has(nd.nodeIndex) || steerFSet?.has(nd.nodeIndex)) oy += steerRad;
+          if (steerMSet?.has(nd.nodeIndex)) oy += steerRad * 0.45;
+          if (this.barrelSpin && spinSet?.has(nd.nodeIndex)) oz += this.spinAngleRad;
+          const manual = this.boneOverrides.get(nd.name);
+          if (manual) {
+            ox += manual[0] * DEG;
+            oy += manual[1] * DEG;
+            oz += manual[2] * DEG;
+          }
+
+          const hasOverride = ox !== 0 || oy !== 0 || oz !== 0;
+          let loc: Float32Array;
+          if (!pose && !hasOverride && nd.matrix) {
+            loc = nd.matrix;
+          } else {
+            const baseR: Quat = pose?.rotation || nd.rotation;
+            const rot: Quat = hasOverride ? quatNormalize(quatMul(baseR, quatFromEulerXYZ(ox, oy, oz))) : baseR;
+            loc = M4.trs(pose?.translation || nd.translation, rot, pose?.scale || nd.scale);
+          }
+
+          modelMats[i] = nd.parent < 0 ? loc : M4.mul(modelMats[nd.parent], loc);
+          worldMats[i] = M4.mul(rootBase, modelMats[i]);
+          normalMats[i] = nd.mesh >= 0 ? M4.normalMat3(worldMats[i]) : rootNormalMat;
+        }
+
+        this.scene.cachedLightCount = packPunctualLights(parsed, worldMats, normScale, this.lightBuf, this.maxLights);
+        this.scene.cachedPoseSig = poseSig;
+        this.scene.cachedRootBase = rootBase;
+        this.scene.cachedModelMats = modelMats;
+        this.scene.cachedWorldMats = worldMats;
+        this.scene.cachedNormalMats = normalMats;
       }
 
-      // Pass 0: Render real-time directional shadow map (with GPU skinning!)
-      if (this.shadowReady && this.shadowFbo && this.shadowTex) {
-        this.drawShadowPass(parsed, meshes, rootBase, modelMats, worldMats, lightVP);
+      // Pass 0: Render real-time directional shadow map ONLY in non-interior scenes when pose changed!
+      if (useShadow && this.shadowFbo && this.shadowTex) {
+        if (poseSig !== this.lastShadowSig || forcePoseUpdate) {
+          this.lastShadowSig = poseSig;
+          this.drawShadowPass(parsed, meshes, rootBase, modelMats, worldMats, lightVP);
+        }
       }
     }
 
-    // Bind main canvas framebuffer & render fullscreen sky/backdrop dome
+    // Front-to-back Early-Z pass ordering:
+    //   1. Opaque 3D Model (closest geometry writes depth first)
+    //   2. Opaque Terrain / Ocean / Seabed / Studio Floor (Early-Z rejects behind model)
+    //   3. Fullscreen Sky at z=1.0 with LEQUAL (Early-Z skips 55-75% of screen pixels!)
+    //   4. Transparent BLEND model primitives + optional rig overlay lines
     const sceneId = SCENE_IDS[this.sceneType] ?? 0;
-    gl.viewport(0, 0, w, h);
-    gl.clearColor(0.06, 0.07, 0.09, 1.0);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    // Compute camera basis vectors for the ray-dir sky shader
+    gl.viewport(0, 0, w, h);
+    gl.depthMask(true);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+
+    const drawModelPass = (blendPass: boolean): void => {
+      if (!this.scene || !rootBase) return;
+      const { parsed, meshes, textures, cachedLightCount } = this.scene;
+      gl.useProgram(this.prog);
+      gl.uniform3f(this.uni.uCamPos, eye[0], eye[1], eye[2]);
+      gl.uniform3f(this.uni.uTeamCol, this.teamCol[0], this.teamCol[1], this.teamCol[2]);
+      gl.uniform1f(this.uni.uScene, sceneId);
+      gl.uniform1f(this.uni.uTime, this.sceneTime);
+      gl.uniformMatrix4fv(this.uni.uLightVP, false, lightVP);
+      this.bindTex(5, useShadow && this.shadowTex ? this.shadowTex : this.fallbackWhite, this.uni.uShadowMap);
+      this.bindTex(6, this.noiseTex, this.uni.uNoiseTex);
+      gl.uniform1f(this.uni.uHasShadow, useShadow ? 1.0 : 0.0);
+      gl.uniform1f(this.uni.uLightCount, cachedLightCount);
+      if (cachedLightCount > 0) {
+        gl.uniform4fv(this.uni.uLightData, this.lightBuf);
+      }
+
+      const defMat = defaultMaterial();
+      const hasTeamEmi = Boolean(this.externalTex.teamEmissive);
+      this.bindTex(4, this.externalTex.teamEmissive || this.fallbackBlack, this.uni.uTeamEmi);
+      gl.uniform1f(this.uni.uHasTeamEmi, hasTeamEmi ? 1.0 : 0.0);
+      gl.uniform1f(this.uni.uMode, 0.0);
+
+      if (blendPass) {
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+      } else {
+        gl.disable(gl.BLEND);
+        gl.depthMask(true);
+      }
+
+      for (let i = 0; i < parsed.nodes.length; i++) {
+        const nd = parsed.nodes[i];
+        if (nd.mesh < 0 || !meshes[nd.mesh]) continue;
+        const primList = meshes[nd.mesh];
+        let anyInPass = false;
+        for (const pr of primList) {
+          const mat = pr.materialIndex >= 0 && parsed.materials[pr.materialIndex] ? parsed.materials[pr.materialIndex] : defMat;
+          if ((mat.alphaMode === 'BLEND') === blendPass) { anyInPass = true; break; }
+        }
+        if (!anyInPass) continue;
+
+        const skin = nd.skin >= 0 ? parsed.skins[nd.skin] : undefined;
+        if (skin) {
+          const count = Math.min(skin.joints.length, this.maxJoints);
+          for (let j = 0; j < count; j++) {
+            const jPos = parsed.nodeIndexToPos.get(skin.joints[j]);
+            const jm = jPos !== undefined ? M4.mul(modelMats[jPos], skin.inverseBindMatrices[j]) : M4.ident();
+            const off = j * 12;
+            this.jointBuf[off] = jm[0];     this.jointBuf[off + 1] = jm[4];  this.jointBuf[off + 2] = jm[8];   this.jointBuf[off + 3] = jm[12];
+            this.jointBuf[off + 4] = jm[1]; this.jointBuf[off + 5] = jm[5];  this.jointBuf[off + 6] = jm[9];   this.jointBuf[off + 7] = jm[13];
+            this.jointBuf[off + 8] = jm[2]; this.jointBuf[off + 9] = jm[6];  this.jointBuf[off + 10] = jm[10]; this.jointBuf[off + 11] = jm[14];
+          }
+          gl.uniform4fv(this.uni.uJointRows, this.jointBuf);
+        }
+
+        for (const pr of primList) {
+          const mat: GlbMaterial = pr.materialIndex >= 0 && parsed.materials[pr.materialIndex]
+            ? parsed.materials[pr.materialIndex]
+            : defMat;
+          if ((mat.alphaMode === 'BLEND') !== blendPass) continue;
+
+          const albTex = this.externalTex.albedo
+            || (mat.baseColorTexture >= 0 ? textures[mat.baseColorTexture] : null)
+            || this.fallbackWhite;
+          const ormTex = this.externalTex.orm
+            || (mat.metallicRoughnessTexture >= 0 ? textures[mat.metallicRoughnessTexture] : null)
+            || (mat.occlusionTexture >= 0 ? textures[mat.occlusionTexture] : null)
+            || this.fallbackWhite;
+          const nrmTex = this.externalTex.normal
+            || (mat.normalTexture >= 0 ? textures[mat.normalTexture] : null);
+          const emiTex = this.externalTex.emissive
+            || (mat.emissiveTexture >= 0 ? textures[mat.emissiveTexture] : null)
+            || this.fallbackWhite;
+
+          this.bindTex(0, albTex, this.uni.uAlb);
+          this.bindTex(1, ormTex, this.uni.uOrm);
+          this.bindTex(2, nrmTex || this.fallbackNormal, this.uni.uNrm);
+          this.bindTex(3, emiTex, this.uni.uEmi);
+
+          gl.uniform4f(
+            this.uni.uBaseColorFactor,
+            mat.baseColorFactor[0], mat.baseColorFactor[1], mat.baseColorFactor[2], mat.baseColorFactor[3],
+          );
+          gl.uniform1f(this.uni.uMetallicFactor, this.externalTex.orm ? 1.0 : mat.metallicFactor);
+          gl.uniform1f(this.uni.uRoughnessFactor, this.externalTex.orm ? 1.0 : mat.roughnessFactor);
+
+          const hasEmiTex = Boolean(this.externalTex.emissive || mat.emissiveTexture >= 0);
+          const ef = mat.emissiveFactor;
+          const efZero = ef[0] === 0 && ef[1] === 0 && ef[2] === 0;
+          if (hasEmiTex && efZero && this.externalTex.emissive) {
+            gl.uniform3f(this.uni.uEmissiveFactor, 1, 1, 1);
+          } else {
+            gl.uniform3f(this.uni.uEmissiveFactor, ef[0], ef[1], ef[2]);
+          }
+          gl.uniform1f(this.uni.uEmissiveStrength, mat.emissiveStrength);
+          gl.uniform1f(this.uni.uNormalScale, mat.normalScale);
+          gl.uniform1f(this.uni.uOcclusionStrength, (this.externalTex.orm || mat.occlusionTexture >= 0) ? mat.occlusionStrength : 0.0);
+          gl.uniform1f(this.uni.uClearcoat, mat.clearcoatFactor);
+          gl.uniform1f(this.uni.uClearcoatRoughness, mat.clearcoatRoughnessFactor);
+          gl.uniform1f(this.uni.uDielectricF0, mat.dielectricF0);
+          gl.uniform1f(this.uni.uHasNormalMap, nrmTex && pr.hasUV ? 1.0 : 0.0);
+          gl.uniform1f(this.uni.uAlphaCutoff, mat.alphaMode === 'MASK' ? mat.alphaCutoff : 0.0);
+          gl.uniform1f(this.uni.uMode, mat.satinAmbientHack ? 1.0 : 0.0);
+
+          if (mat.doubleSided) gl.disable(gl.CULL_FACE);
+          else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); }
+
+          const useSkin = Boolean(skin && pr.skinVbo);
+          const drawModel = useSkin ? rootBase : worldMats[i];
+          const drawNorm = useSkin ? rootNormalMat : normalMats[i];
+          this.drawPrimitive(pr.vbo, useSkin ? pr.skinVbo : null, pr.ibo, pr.indexCount, pr.indexType, drawModel, drawNorm, vp);
+        }
+      }
+    };
+
+    // Pass 1: Opaque 3D Model primitives first (maximizes hardware Early-Z!)
+    let hasBlendPrims = false;
+    if (this.scene && rootBase) {
+      drawModelPass(false);
+      const defMat = defaultMaterial();
+      for (const m of this.scene.meshes) {
+        for (const pr of m) {
+          const mat = pr.materialIndex >= 0 && this.scene.parsed.materials[pr.materialIndex] ? this.scene.parsed.materials[pr.materialIndex] : defMat;
+          if (mat.alphaMode === 'BLEND') { hasBlendPrims = true; break; }
+        }
+        if (hasBlendPrims) break;
+      }
+    }
+
+    // Pass 2: Opaque Terrain / Ocean / Seabed / Studio Floor (Early-Z rejects behind model; zero BLEND cost!)
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    if (this.sceneType === 'ground' || this.sceneType === 'seabed' || this.sceneType === 'ocean') {
+      const terr = this.getTerrainGpu(this.sceneType);
+      gl.useProgram(this.terrainProg);
+      gl.disable(gl.CULL_FACE);
+      gl.bindBuffer(gl.ARRAY_BUFFER, terr.vbo);
+      if (this.terrainAttr.pos >= 0) { gl.enableVertexAttribArray(this.terrainAttr.pos); gl.vertexAttribPointer(this.terrainAttr.pos, 3, gl.FLOAT, false, 32, 0); }
+      if (this.terrainAttr.norm >= 0) { gl.enableVertexAttribArray(this.terrainAttr.norm); gl.vertexAttribPointer(this.terrainAttr.norm, 3, gl.FLOAT, false, 32, 12); }
+      if (this.terrainAttr.uv >= 0) { gl.enableVertexAttribArray(this.terrainAttr.uv); gl.vertexAttribPointer(this.terrainAttr.uv, 2, gl.FLOAT, false, 32, 24); }
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, terr.ibo);
+      gl.uniformMatrix4fv(this.terrainUni.uMVP, false, vp);
+      gl.uniformMatrix4fv(this.terrainUni.uLightVP, false, lightVP);
+      this.bindTex(5, useShadow && this.shadowTex ? this.shadowTex : this.fallbackWhite, this.terrainUni.uShadowMap);
+      this.bindTex(6, this.noiseTex, this.terrainUni.uNoiseTex);
+      gl.uniform1f(this.terrainUni.uHasShadow, useShadow ? 1.0 : 0.0);
+      gl.uniform3f(this.terrainUni.uCamPos, eye[0], eye[1], eye[2]);
+      gl.uniform1f(this.terrainUni.uScene, sceneId);
+      gl.uniform1f(this.terrainUni.uTime, this.sceneTime);
+      gl.uniform1f(this.terrainUni.uShadowR, 1.9);
+      gl.drawElements(gl.TRIANGLES, terr.count, gl.UNSIGNED_SHORT, 0);
+      if (this.terrainAttr.pos >= 0) gl.disableVertexAttribArray(this.terrainAttr.pos);
+      if (this.terrainAttr.norm >= 0) gl.disableVertexAttribArray(this.terrainAttr.norm);
+      if (this.terrainAttr.uv >= 0) gl.disableVertexAttribArray(this.terrainAttr.uv);
+    } else if (this.sceneType === 'studio' && this.showFloor) {
+      gl.useProgram(this.prog);
+      gl.uniform3f(this.uni.uCamPos, eye[0], eye[1], eye[2]);
+      gl.uniformMatrix4fv(this.uni.uLightVP, false, lightVP);
+      this.bindTex(5, useShadow && this.shadowTex ? this.shadowTex : this.fallbackWhite, this.uni.uShadowMap);
+      gl.uniform1f(this.uni.uHasShadow, useShadow ? 1.0 : 0.0);
+      gl.disable(gl.CULL_FACE);
+      gl.uniform1f(this.uni.uMode, 2.0);
+      gl.uniform1f(this.uni.uShadowR, 1.9);
+      gl.uniform1f(this.uni.uShowGrid, this.showGrid ? 1.0 : 0.0);
+      const ident3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+      this.drawPrimitive(this.floorVbo, null, this.floorIbo, 6, gl.UNSIGNED_SHORT, M4.ident(), ident3, vp);
+    }
+
+    // Pass 3: Fullscreen Sky Dome at z=1.0 with LEQUAL (GPU Early-Z skips all covered pixels!)
     let fx = target[0] - eye[0], fy = target[1] - eye[1], fz = target[2] - eye[2];
     const fl = Math.hypot(fx, fy, fz) || 1;
     fx /= fl; fy /= fl; fz /= fl;
-    let rx = fy * 0 - fz * 1, ry = fz * 0 - fx * 0, rz = fx * 1 - fy * 0;
+    let rx = -fz, ry = 0, rz = fx;
     const rl = Math.hypot(rx, ry, rz) || 1;
     rx /= rl; ry /= rl; rz /= rl;
     const ux = ry * fz - rz * fy, uy = rz * fx - rx * fz, uz = rx * fy - ry * fx;
 
-    gl.disable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
     gl.depthMask(false);
     gl.disable(gl.CULL_FACE);
     gl.disable(gl.BLEND);
     gl.useProgram(this.skyProg);
+    this.bindTex(6, this.noiseTex, this.skyUni.uNoiseTex);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.skyVbo);
     if (this.skyAttrPos >= 0) {
       gl.enableVertexAttribArray(this.skyAttrPos);
@@ -1528,153 +1991,17 @@ export class StudioRenderer {
     gl.uniform1f(this.skyUni.uTime, this.sceneTime);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (this.skyAttrPos >= 0) gl.disableVertexAttribArray(this.skyAttrPos);
+
+    // Pass 4: Transparent BLEND primitives + optional 3D rig overlay lines
+    gl.depthFunc(gl.LESS);
+    if (hasBlendPrims) {
+      drawModelPass(true);
+    }
     gl.depthMask(true);
-    gl.enable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
 
-    const useShadow = Boolean(this.scene && this.shadowReady && this.shadowTex);
-
-    // Procedural terrain / seabed pass (with real-time PCF cast shadow + alpha-feathered seamless horizon!)
-    if (this.sceneType === 'ground' || this.sceneType === 'seabed') {
-      const terr = this.getTerrainGpu(this.sceneType);
-      gl.useProgram(this.terrainProg);
-      gl.disable(gl.CULL_FACE);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.bindBuffer(gl.ARRAY_BUFFER, terr.vbo);
-      if (this.terrainAttr.pos >= 0) { gl.enableVertexAttribArray(this.terrainAttr.pos); gl.vertexAttribPointer(this.terrainAttr.pos, 3, gl.FLOAT, false, 32, 0); }
-      if (this.terrainAttr.norm >= 0) { gl.enableVertexAttribArray(this.terrainAttr.norm); gl.vertexAttribPointer(this.terrainAttr.norm, 3, gl.FLOAT, false, 32, 12); }
-      if (this.terrainAttr.uv >= 0) { gl.enableVertexAttribArray(this.terrainAttr.uv); gl.vertexAttribPointer(this.terrainAttr.uv, 2, gl.FLOAT, false, 32, 24); }
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, terr.ibo);
-      gl.uniformMatrix4fv(this.terrainUni.uMVP, false, vp);
-      gl.uniformMatrix4fv(this.terrainUni.uLightVP, false, lightVP);
-      this.bindTex(5, useShadow && this.shadowTex ? this.shadowTex : this.fallbackWhite, this.terrainUni.uShadowMap);
-      gl.uniform1f(this.terrainUni.uHasShadow, useShadow ? 1.0 : 0.0);
-      gl.uniform3f(this.terrainUni.uCamPos, eye[0], eye[1], eye[2]);
-      gl.uniform1f(this.terrainUni.uScene, sceneId);
-      gl.uniform1f(this.terrainUni.uTime, this.sceneTime);
-      gl.uniform1f(this.terrainUni.uShadowR, 1.9);
-      gl.drawElements(gl.TRIANGLES, terr.count, gl.UNSIGNED_SHORT, 0);
-      if (this.terrainAttr.pos >= 0) gl.disableVertexAttribArray(this.terrainAttr.pos);
-      if (this.terrainAttr.norm >= 0) gl.disableVertexAttribArray(this.terrainAttr.norm);
-      if (this.terrainAttr.uv >= 0) gl.disableVertexAttribArray(this.terrainAttr.uv);
-    }
-
-    // Bind main PBR program
-    gl.useProgram(this.prog);
-    gl.uniform3f(this.uni.uCamPos, eye[0], eye[1], eye[2]);
-    gl.uniform3f(this.uni.uTeamCol, this.teamCol[0], this.teamCol[1], this.teamCol[2]);
-    gl.uniform1f(this.uni.uScene, sceneId);
-    gl.uniform1f(this.uni.uTime, this.sceneTime);
-    gl.uniformMatrix4fv(this.uni.uLightVP, false, lightVP);
-    this.bindTex(5, useShadow && this.shadowTex ? this.shadowTex : this.fallbackWhite, this.uni.uShadowMap);
-    gl.uniform1f(this.uni.uHasShadow, useShadow ? 1.0 : 0.0);
-
-    // Classic studio floor (studio scene only)
-    if (this.sceneType === 'studio' && this.showFloor) {
-      gl.disable(gl.CULL_FACE);
-      gl.disable(gl.BLEND);
-      gl.uniform1f(this.uni.uMode, 2.0);
-      gl.uniform1f(this.uni.uShadowR, 1.9);
-      gl.uniform1f(this.uni.uShowGrid, this.showGrid ? 1.0 : 0.0);
-      this.drawPrimitive(this.floorVbo, null, this.floorIbo, 6, gl.UNSIGNED_SHORT, M4.ident(), vp);
-    }
-
-    if (!this.scene || !rootBase) return;
-
-    const { parsed, rig, meshes, textures } = this.scene;
-
-    // Pass 2: Draw all mesh primitives (with GPU skeletal skinning when nd.skin >= 0)
-    const defMat = defaultMaterial();
-    const hasTeamEmi = Boolean(this.externalTex.teamEmissive);
-    this.bindTex(4, this.externalTex.teamEmissive || this.fallbackBlack, this.uni.uTeamEmi);
-    gl.uniform1f(this.uni.uHasTeamEmi, hasTeamEmi ? 1.0 : 0.0);
-    gl.uniform1f(this.uni.uMode, 0.0);
-
-    for (let i = 0; i < parsed.nodes.length; i++) {
-      const nd = parsed.nodes[i];
-      if (nd.mesh < 0 || !meshes[nd.mesh]) continue;
-
-      const skin = nd.skin >= 0 ? parsed.skins[nd.skin] : undefined;
-      if (skin) {
-        const count = Math.min(skin.joints.length, this.maxJoints);
-        for (let j = 0; j < count; j++) {
-          const jPos = parsed.nodeIndexToPos.get(skin.joints[j]);
-          const jm = jPos !== undefined ? M4.mul(modelMats[jPos], skin.inverseBindMatrices[j]) : M4.ident();
-          const off = j * 12;
-          // Pack column-major mat4 into 3 vec4 rows for compact 3x4 GPU skinning
-          this.jointBuf[off] = jm[0];     this.jointBuf[off + 1] = jm[4];  this.jointBuf[off + 2] = jm[8];   this.jointBuf[off + 3] = jm[12];
-          this.jointBuf[off + 4] = jm[1]; this.jointBuf[off + 5] = jm[5];  this.jointBuf[off + 6] = jm[9];   this.jointBuf[off + 7] = jm[13];
-          this.jointBuf[off + 8] = jm[2]; this.jointBuf[off + 9] = jm[6];  this.jointBuf[off + 10] = jm[10]; this.jointBuf[off + 11] = jm[14];
-        }
-        gl.uniform4fv(this.uni.uJointRows, this.jointBuf);
-      }
-
-      for (const pr of meshes[nd.mesh]) {
-        const mat: GlbMaterial = pr.materialIndex >= 0 && parsed.materials[pr.materialIndex]
-          ? parsed.materials[pr.materialIndex]
-          : defMat;
-
-        const albTex = this.externalTex.albedo
-          || (mat.baseColorTexture >= 0 ? textures[mat.baseColorTexture] : null)
-          || this.fallbackWhite;
-        const ormTex = this.externalTex.orm
-          || (mat.metallicRoughnessTexture >= 0 ? textures[mat.metallicRoughnessTexture] : null)
-          || (mat.occlusionTexture >= 0 ? textures[mat.occlusionTexture] : null)
-          || this.fallbackWhite;
-        const nrmTex = this.externalTex.normal
-          || (mat.normalTexture >= 0 ? textures[mat.normalTexture] : null);
-        const emiTex = this.externalTex.emissive
-          || (mat.emissiveTexture >= 0 ? textures[mat.emissiveTexture] : null)
-          || this.fallbackWhite;
-
-        this.bindTex(0, albTex, this.uni.uAlb);
-        this.bindTex(1, ormTex, this.uni.uOrm);
-        this.bindTex(2, nrmTex || this.fallbackNormal, this.uni.uNrm);
-        this.bindTex(3, emiTex, this.uni.uEmi);
-
-        gl.uniform4f(
-          this.uni.uBaseColorFactor,
-          mat.baseColorFactor[0], mat.baseColorFactor[1], mat.baseColorFactor[2], mat.baseColorFactor[3],
-        );
-        gl.uniform1f(this.uni.uMetallicFactor, this.externalTex.orm ? 1.0 : mat.metallicFactor);
-        gl.uniform1f(this.uni.uRoughnessFactor, this.externalTex.orm ? 1.0 : mat.roughnessFactor);
-
-        const hasEmiTex = Boolean(this.externalTex.emissive || mat.emissiveTexture >= 0);
-        const ef = mat.emissiveFactor;
-        const efZero = ef[0] === 0 && ef[1] === 0 && ef[2] === 0;
-        if (hasEmiTex && efZero && this.externalTex.emissive) {
-          gl.uniform3f(this.uni.uEmissiveFactor, 1, 1, 1);
-        } else {
-          gl.uniform3f(this.uni.uEmissiveFactor, ef[0], ef[1], ef[2]);
-        }
-        gl.uniform1f(this.uni.uEmissiveStrength, mat.emissiveStrength);
-        gl.uniform1f(this.uni.uNormalScale, mat.normalScale);
-        gl.uniform1f(this.uni.uOcclusionStrength, (this.externalTex.orm || mat.occlusionTexture >= 0) ? mat.occlusionStrength : 0.0);
-        gl.uniform1f(this.uni.uClearcoat, mat.clearcoatFactor);
-        gl.uniform1f(this.uni.uClearcoatRoughness, mat.clearcoatRoughnessFactor);
-        gl.uniform1f(this.uni.uDielectricF0, mat.dielectricF0);
-        gl.uniform1f(this.uni.uHasNormalMap, nrmTex && pr.hasUV ? 1.0 : 0.0);
-        gl.uniform1f(this.uni.uAlphaCutoff, mat.alphaMode === 'MASK' ? mat.alphaCutoff : 0.0);
-
-        if (mat.doubleSided) gl.disable(gl.CULL_FACE);
-        else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); }
-
-        if (mat.alphaMode === 'BLEND') {
-          gl.enable(gl.BLEND);
-          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-        } else {
-          gl.disable(gl.BLEND);
-        }
-
-        const useSkin = Boolean(skin && pr.skinVbo);
-        const drawModel = useSkin ? rootBase : worldMats[i];
-        this.drawPrimitive(pr.vbo, useSkin ? pr.skinVbo : null, pr.ibo, pr.indexCount, pr.indexType, drawModel, vp);
-      }
-    }
-
-    // Pass 3: Optional 3D muzzle sightlines & skeleton bone overlay
-    if ((this.showMuzzles || this.showBones) && rig.hasSkin) {
-      this.drawRigOverlay(vp, parsed, rig, worldMats);
+    if (this.scene && (this.showMuzzles || this.showBones) && this.scene.rig.hasSkin) {
+      this.drawRigOverlay(vp, this.scene.parsed, this.scene.rig, worldMats);
     }
   }
 
@@ -1683,6 +2010,7 @@ export class StudioRenderer {
     this.destroyed = true;
     this.isRunning = false;
     if (this.rafId) { cancelAnimationFrame(this.rafId); this.rafId = 0; }
+    if (this.wheelIdleTimer) { clearTimeout(this.wheelIdleTimer); this.wheelIdleTimer = 0; }
     this.io?.disconnect();
     this.ro?.disconnect();
     document.removeEventListener('visibilitychange', this.onVisChange);
@@ -1703,6 +2031,7 @@ export class StudioRenderer {
     gl.deleteTexture(this.fallbackWhite);
     gl.deleteTexture(this.fallbackNormal);
     gl.deleteTexture(this.fallbackBlack);
+    gl.deleteTexture(this.noiseTex);
     if (this.shadowTex) gl.deleteTexture(this.shadowTex);
     if (this.shadowDepthRb) gl.deleteRenderbuffer(this.shadowDepthRb);
     if (this.shadowFbo) gl.deleteFramebuffer(this.shadowFbo);

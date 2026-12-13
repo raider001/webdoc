@@ -42,10 +42,12 @@ Read them in order for a tour, or jump straight to the job at hand:
     framed container, and how to register a new widget type.
   - [3D model viewer](Docs/features/model-viewer) (`model-viewer` plugin) — an
     interactive glTF `.glb` model with LODs, animations and a rig test dock.
+  - [Music & stem player](Docs/features/music-player) (`music-player` plugin) —
+    an interactive playlist, waveform scrubber and seamless-loop audition deck.
   - [Software designs](Docs/how-to/diagrams) (`software-design` plugin) — UML,
     sequence, activity and wireframe diagrams you edit by drawing.
 
-  The first four are built in. The two plugins load only when they are named in
+  The first four are built in. The three plugins load only when they are named in
   `config.json`'s `plugins` list.
 - [Trace requirements](Docs/how-to/requirements) — author requirement tables that
   trace to and from one another.

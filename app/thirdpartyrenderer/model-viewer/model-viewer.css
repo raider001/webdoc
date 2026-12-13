@@ -31,11 +31,17 @@
   line-height: 1.2;
   z-index: 2;
 }
-.wd-mv-hud-tl { top: .5rem; left: .6rem; pointer-events: none; }
-.wd-mv-hud-tr { top: .5rem; right: .6rem; }
+.wd-mv-hud-tl { top: .5rem; left: .6rem; max-width: calc(40% - .8rem); pointer-events: auto; }
+.wd-mv-hud-tr { top: .5rem; right: .6rem; max-width: calc(60% - .6rem); justify-content: flex-end; gap: .28rem; }
+.wd-mv-hud-tr .wd-mv-btn { font-size: .7rem; padding: .18rem .44rem; }
 .wd-mv-hud-bl { bottom: .5rem; left: .6rem; }
-.wd-mv-hud-br { bottom: .5rem; right: .6rem; }
+.wd-mv-hud-br { bottom: .5rem; right: .6rem; justify-content: flex-end; }
 .wd-mv-badge {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: .2rem .5rem;
   border-radius: .3rem;
   background: rgba(12, 14, 18, .72);

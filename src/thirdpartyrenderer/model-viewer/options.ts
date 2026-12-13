@@ -22,9 +22,9 @@ export interface TeamSwatch {
   linear: [number, number, number];
 }
 
-export type ViewerScene = 'studio' | 'ground' | 'sky' | 'seabed' | 'space';
+export type ViewerScene = 'studio' | 'interior' | 'ground' | 'sky' | 'ocean' | 'seabed' | 'space';
 
-export const VIEWER_SCENES: readonly ViewerScene[] = ['studio', 'ground', 'sky', 'seabed', 'space'];
+export const VIEWER_SCENES: readonly ViewerScene[] = ['studio', 'interior', 'ground', 'sky', 'ocean', 'seabed', 'space'];
 
 export interface ViewerConfig {
   title: string;
@@ -134,9 +134,11 @@ function clamp(v: number, lo: number, hi: number): number {
 
 function parseScene(raw: unknown): ViewerScene {
   const s = String(raw || '').trim().toLowerCase();
+  if (s === 'interior' || s === 'indoor' || s === 'cabin' || s === 'bridge' || s === 'room') return 'interior';
   if (s === 'ground' || s === 'land' || s === 'terrain') return 'ground';
   if (s === 'sky' || s === 'air' || s === 'clouds') return 'sky';
-  if (s === 'seabed' || s === 'sea' || s === 'ocean' || s === 'navy' || s === 'underwater') return 'seabed';
+  if (s === 'ocean' || s === 'sea' || s === 'water' || s === 'surface') return 'ocean';
+  if (s === 'seabed' || s === 'navy' || s === 'naval' || s === 'underwater') return 'seabed';
   if (s === 'space' || s === 'orbit' || s === 'orbital') return 'space';
   return 'studio';
 }
@@ -200,20 +202,24 @@ export function normalizeViewerOptions(
   const distRaw = Number(options.distance);
   const hoverRaw = Number(options.hover);
 
+  const scene = parseScene(options.scene);
+  const defaultYaw = scene === 'interior' ? 1.98 : -0.68;
+  const defaultPitch = scene === 'interior' ? 0.46 : 0.30;
+
   return {
     title: typeof options.title === 'string' ? options.title.trim() : '',
     lods,
     textures,
     teamSwatches: parseTeamSwatches(options.teamColors),
     height,
-    scene: parseScene(options.scene),
+    scene,
     animate: options.animate !== false,
     autoRotate: options.autoRotate === true,
     showFloor: options.showFloor !== false,
     showGrid: options.showGrid !== false,
     hover: Number.isFinite(hoverRaw) ? clamp(hoverRaw, 0, 4) : 0,
-    yaw: Number.isFinite(yawRaw) ? yawRaw : -0.68,
-    pitch: Number.isFinite(pitchRaw) ? clamp(pitchRaw, 0.04, 1.45) : 0.30,
+    yaw: Number.isFinite(yawRaw) ? yawRaw : defaultYaw,
+    pitch: Number.isFinite(pitchRaw) ? clamp(pitchRaw, -0.65, 1.45) : defaultPitch,
     distance: Number.isFinite(distRaw) && distRaw > 0 ? distRaw : undefined,
   };
 }

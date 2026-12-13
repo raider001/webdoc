@@ -5,5 +5,5 @@
   ],
   "defaultDoc": "Docs/overview",
   "theme": "auto",
-  "plugins": ["mermaid", "widget-panel", "software-design", "model-viewer"]
+  "plugins": ["mermaid", "widget-panel", "software-design", "model-viewer", "music-player"]
 }

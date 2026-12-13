@@ -1,4 +1,4 @@
-// model-viewer.ts - generic WebGL 1.0 PBR + AgX 3D model viewer widget plugin for WebDoc.
+// model-viewer.ts - generic WebGPU / WebGL PBR + AgX 3D model viewer widget plugin for WebDoc.
 // Supports glTF 2.0 static & skeletal-skinned models, animation playback/scrubbing, and interactive rig/aim testing.
 // Enable with "plugins": ["model-viewer"] in config.json.
 
@@ -11,12 +11,15 @@ import type { ViewerConfig, ViewerScene } from './model-viewer/options.js';
 
 const SCENE_LABELS: Record<ViewerScene, string> = {
   studio: 'Studio',
+  interior: 'Interior',
   ground: 'Ground',
   sky: 'Sky',
+  ocean: 'Ocean',
   seabed: 'Seabed',
   space: 'Space',
 };
-import { StudioRenderer } from './model-viewer/renderer.js';
+import { createBestRenderer } from './model-viewer/webgpu-renderer.js';
+import type { AnyStudioRenderer } from './model-viewer/webgpu-renderer.js';
 
 const STYLE_ATTR = 'data-wd-model-viewer-style';
 
@@ -45,6 +48,7 @@ interface RigPanelRefs {
   speedSelect: HTMLSelectElement;
   // Smart rig sliders & toggles row
   rigRow: HTMLElement;
+  turretsWrap: HTMLElement;
   yawWrap: HTMLElement;
   yawRange: HTMLInputElement;
   yawVal: HTMLSpanElement;
@@ -74,7 +78,7 @@ interface RigPanelRefs {
 
 interface ViewerState {
   config: ViewerConfig;
-  renderer?: StudioRenderer;
+  renderer?: AnyStudioRenderer;
   cache: Map<string, ParsedGlb>;
   activeLod: number;
   rigOpen: boolean;
@@ -105,10 +109,14 @@ function updateBadge(st: ViewerState, parsed?: ParsedGlb): void {
   if (lod && (st.config.lods.length > 1 || !st.config.title)) parts.push(lod.label);
   if (parsed) {
     parts.push(`${parsed.triangleCount.toLocaleString()} tris`);
+    if (parsed.lights.length > 0) parts.push(`${parsed.lights.length} lights`);
     const rig = st.renderer?.getRigInfo();
     if (rig?.hasSkin) parts.push(`${rig.bones.length} bones`);
   }
-  st.badgeEl.textContent = parts.join(' · ') || '3D Model';
+  if (st.renderer) parts.push(st.renderer.backendName);
+  const fullText = parts.join(' · ') || '3D Model';
+  st.badgeEl.textContent = fullText;
+  st.badgeEl.title = fullText;
 }
 
 function makeRangeCtrl(
@@ -191,6 +199,11 @@ function createRigPanel(): RigPanelRefs {
   rigRow.className = 'wd-mv-rig-row';
   rigRow.hidden = true;
 
+  const turretsWrap = document.createElement('div');
+  turretsWrap.className = 'wd-mv-turrets';
+  turretsWrap.style.display = 'contents';
+  turretsWrap.hidden = true;
+
   const yawCtrl = makeRangeCtrl('Turret Yaw', -180, 180, 1, 0);
   const pitchCtrl = makeRangeCtrl('Gun Pitch', -35, 60, 1, 0);
   const steerCtrl = makeRangeCtrl('Steer / Waist', -30, 30, 1, 0);
@@ -225,6 +238,7 @@ function createRigPanel(): RigPanelRefs {
   resetPoseBtn.textContent = 'Reset Pose';
 
   rigRow.append(
+    turretsWrap,
     yawCtrl.wrap,
     pitchCtrl.wrap,
     steerCtrl.wrap,
@@ -279,6 +293,7 @@ function createRigPanel(): RigPanelRefs {
     timeVal: scrub.val,
     speedSelect,
     rigRow,
+    turretsWrap,
     yawWrap: yawCtrl.wrap,
     yawRange: yawCtrl.range,
     yawVal: yawCtrl.val,
@@ -380,8 +395,37 @@ function syncRigPanelForScene(st: ViewerState): void {
     const hasSpin = rig.spinNodes.length > 0;
     const hasMuzzles = rig.muzzleNodes.length > 0;
 
-    p.yawWrap.hidden = !hasYaw;
-    p.pitchWrap.hidden = !hasPitch;
+    const multiTurret = rig.turretGroups.length > 1;
+    p.turretsWrap.innerHTML = '';
+    p.turretsWrap.hidden = !multiTurret;
+    if (multiTurret) {
+      p.yawWrap.hidden = true;
+      p.pitchWrap.hidden = true;
+      for (const grp of rig.turretGroups) {
+        const cur = r.getTurretOverride(grp.id);
+        if (grp.yawNode >= 0) {
+          const yCtrl = makeRangeCtrl(`${grp.label} Yaw`, -180, 180, 1, cur.yawDeg);
+          yCtrl.range.addEventListener('input', () => {
+            const v = Number(yCtrl.range.value);
+            yCtrl.val.textContent = formatDeg(v);
+            r.setTurretYaw(grp.id, v);
+          });
+          p.turretsWrap.append(yCtrl.wrap);
+        }
+        if (grp.pitchNodes.length > 0) {
+          const pCtrl = makeRangeCtrl(`${grp.label} Pitch`, -35, 60, 1, cur.pitchDeg);
+          pCtrl.range.addEventListener('input', () => {
+            const v = Number(pCtrl.range.value);
+            pCtrl.val.textContent = formatDeg(v);
+            r.setTurretPitch(grp.id, v);
+          });
+          p.turretsWrap.append(pCtrl.wrap);
+        }
+      }
+    } else {
+      p.yawWrap.hidden = !hasYaw;
+      p.pitchWrap.hidden = !hasPitch;
+    }
     p.steerWrap.hidden = !hasSteer;
     p.sweepBtn.hidden = !(hasYaw || hasPitch);
     p.spinBtn.hidden = !hasSpin;
@@ -435,7 +479,14 @@ async function selectLod(ctx: WidgetContext, st: ViewerState, index: number, pre
     st.statusEl.hidden = false;
     parsed = await fetchGlb(lod.url, ctx.signal);
     if (ctx.signal.aborted) return;
-    st.cache.set(lod.url, parsed);
+    // Keep JS heap lean when toggling multi-million-tri Cinema archives across 9 viewers
+    if (parsed.triangleCount <= 250_000) {
+      if (st.cache.size >= 2) {
+        const oldest = st.cache.keys().next().value;
+        if (oldest !== undefined) st.cache.delete(oldest);
+      }
+      st.cache.set(lod.url, parsed);
+    }
   }
   await st.renderer.setScene(parsed, ctx.signal, preserveCamera);
   if (ctx.signal.aborted) return;
@@ -449,7 +500,7 @@ registerWidget({
   name: 'model-viewer',
   displayName: '3D model viewer',
   icon: '◇',
-  description: 'Interactive WebGL PBR viewer for glTF 2.0 (.glb) 3D models with skeletal animation and rig testing.',
+  description: 'Interactive WebGPU / WebGL PBR viewer for glTF 2.0 (.glb) 3D models with skeletal animation and rig testing.',
   editor: {
     fields: [
       {
@@ -472,7 +523,7 @@ registerWidget({
       { name: 'autoRotate', label: 'Auto-rotate camera', type: 'boolean', default: false },
       { name: 'showFloor', label: 'Show studio floor', type: 'boolean', default: true },
       { name: 'showGrid', label: 'Show floor grid', type: 'boolean', default: true },
-      { name: 'scene', label: 'Scene backdrop', type: 'select', choices: ['studio', 'ground', 'sky', 'seabed', 'space'], default: 'studio' },
+      { name: 'scene', label: 'Scene backdrop', type: 'select', choices: ['studio', 'interior', 'ground', 'sky', 'ocean', 'seabed', 'space'], default: 'studio' },
       { name: 'hover', label: 'Hover height', type: 'number', default: 0, min: 0, max: 4, hint: 'Lift flying/hovering models above the studio floor (0–4)' },
       { name: 'teamColors', label: 'Show team-color swatches', type: 'boolean', default: false },
     ],
@@ -579,7 +630,7 @@ registerWidget({
     sceneBtn.className = 'wd-mv-btn';
     let curScene: ViewerScene = config.scene;
     sceneBtn.textContent = SCENE_LABELS[curScene];
-    sceneBtn.title = 'Cycle environment (Ground, Sky, Seabed, Space, Studio)';
+    sceneBtn.title = 'Cycle environment (Studio, Interior, Ground, Sky, Ocean, Seabed, Space)';
 
     const resetBtn = document.createElement('button');
     resetBtn.type = 'button';
@@ -828,23 +879,62 @@ registerWidget({
       const sw = st.config.teamSwatches[idx];
       if (sw) btn.style.background = sw.cssColor;
     });
-    const renderer = new StudioRenderer(st.canvas, {
-      yaw: st.config.yaw,
-      pitch: st.config.pitch,
-      distance: st.config.distance,
-      animate: st.config.animate,
-      autoRotate: st.config.autoRotate,
-      showFloor: st.config.showFloor,
-      showGrid: st.config.showGrid,
-      hover: st.config.hover,
-      scene: st.config.scene,
-    });
+
+    // On multi-viewer pages (e.g. 9 viewers on ship-bridge), defer heavy GLB fetch & GPU upload
+    // for off-screen viewers until scrolled within 600px of the viewport.
+    if (typeof IntersectionObserver !== 'undefined' && typeof window !== 'undefined') {
+      const rect = st.stageEl.getBoundingClientRect();
+      const vh = window.innerHeight || 900;
+      if (rect.height > 0 && (rect.top > vh + 600 || rect.bottom < -600)) {
+        st.statusEl.textContent = 'Ready — scroll into view to load 3D model…';
+        await new Promise<void>(resolve => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            obs.disconnect();
+            resolve();
+          };
+          const obs = new IntersectionObserver(entries => {
+            if (entries.some(e => e.isIntersecting)) finish();
+          }, { rootMargin: '600px 0px' });
+          obs.observe(st.stageEl);
+          ctx.signal.addEventListener('abort', finish, { once: true });
+        });
+        if (ctx.signal.aborted) return;
+      }
+    }
+
+    let renderer: AnyStudioRenderer;
+    try {
+      renderer = await createBestRenderer(st.canvas, {
+        yaw: st.config.yaw,
+        pitch: st.config.pitch,
+        distance: st.config.distance,
+        animate: st.config.animate,
+        autoRotate: st.config.autoRotate,
+        showFloor: st.config.showFloor,
+        showGrid: st.config.showGrid,
+        hover: st.config.hover,
+        scene: st.config.scene,
+      });
+    } catch (err) {
+      if (ctx.signal.aborted) return;
+      st.statusEl.textContent = err instanceof Error ? err.message : String(err);
+      st.statusEl.hidden = false;
+      return;
+    }
+    if (ctx.signal.aborted) {
+      renderer.destroy();
+      return;
+    }
     renderer.onFrameTick = (timeSec, durationSec) => {
       if (st.isScrubbing || durationSec <= 0) return;
       st.rigPanel.scrubber.value = String(Math.round((timeSec / durationSec) * 1000));
       st.rigPanel.timeVal.textContent = `${timeSec.toFixed(2)}s`;
     };
     st.renderer = renderer;
+    updateBadge(st);
 
     const tasks: Array<Promise<void>> = [selectLod(ctx, st, 0, false)];
     if (Object.keys(st.config.textures).length) {

@@ -29,6 +29,8 @@ export interface GlbMaterial {
   doubleSided: boolean;
   alphaMode: 'OPAQUE' | 'MASK' | 'BLEND';
   alphaCutoff: number;
+  /** True when a realtime GLB baked a legacy unlit-viewer satin/ambient lift (neutral 0.35-0.55 emissiveFactor without KHR_materials_emissive_strength). */
+  satinAmbientHack: boolean;
   baseColorTexture: number;
   metallicRoughnessTexture: number;
   normalTexture: number;
@@ -61,11 +63,24 @@ export interface GlbSkin {
   inverseBindMatrices: Float32Array[];
 }
 
+export interface GlbLight {
+  name: string;
+  type: 'point' | 'spot' | 'directional';
+  color: Vec3;
+  /** Raw glTF intensity (candela lm/sr for point/spot, lux lm/m^2 for directional). */
+  intensity: number;
+  /** Optional cutoff distance in glTF meters (0 = infinite). */
+  range: number;
+  innerConeAngle: number;
+  outerConeAngle: number;
+}
+
 export interface GlbNode {
   nodeIndex: number;
   name: string;
   mesh: number;
   skin: number;
+  light: number;
   parent: number;
   translation: Vec3;
   rotation: Quat;
@@ -92,6 +107,7 @@ export interface ParsedGlb {
   nodes: GlbNode[];
   nodeIndexToPos: Map<number, number>;
   skins: GlbSkin[];
+  lights: GlbLight[];
   materials: GlbMaterial[];
   textures: GlbTexture[];
   images: GlbImage[];
@@ -111,6 +127,21 @@ export interface NodePose {
 interface RawGltf {
   scene?: number;
   scenes?: Array<{ nodes?: number[] }>;
+  extensions?: {
+    KHR_lights_punctual?: {
+      lights?: Array<{
+        name?: string;
+        type?: string;
+        color?: number[];
+        intensity?: number;
+        range?: number;
+        spot?: {
+          innerConeAngle?: number;
+          outerConeAngle?: number;
+        };
+      }>;
+    };
+  };
   nodes?: Array<{
     name?: string;
     mesh?: number;
@@ -120,6 +151,11 @@ interface RawGltf {
     rotation?: number[];
     scale?: number[];
     matrix?: number[];
+    extensions?: {
+      KHR_lights_punctual?: {
+        light?: number;
+      };
+    };
   }>;
   skins?: Array<{
     name?: string;
@@ -380,6 +416,7 @@ export function defaultMaterial(): GlbMaterial {
     doubleSided: true,
     alphaMode: 'OPAQUE',
     alphaCutoff: 0.5,
+    satinAmbientHack: false,
     baseColorTexture: -1,
     metallicRoughnessTexture: -1,
     normalTexture: -1,
@@ -445,13 +482,20 @@ export function parseGlb(buffer: ArrayBuffer): ParsedGlb {
     const pbr = m.pbrMetallicRoughness || {};
     const bcf = pbr.baseColorFactor;
     const ef = m.emissiveFactor;
+    const rawEmiStrength = m.extensions?.KHR_materials_emissive_strength?.emissiveStrength;
+    const efVec: Vec3 = ef && ef.length === 3 ? [ef[0], ef[1], ef[2]] : [0, 0, 0];
+    const efMax = Math.max(efVec[0], efVec[1], efVec[2]);
+    const isNeutralMidGreyEmi = efVec[0] > 0.30 && efVec[0] < 0.60
+      && Math.abs(efVec[0] - efVec[1]) < 0.01 && Math.abs(efVec[1] - efVec[2]) < 0.01;
+    const isTinyAmbientFloorEmi = m.emissiveTexture === undefined && efMax > 0 && efMax < 0.03;
+    const satinAmbientHack = rawEmiStrength === undefined && (isNeutralMidGreyEmi || isTinyAmbientFloorEmi);
     return {
       name: m.name || '',
       baseColorFactor: bcf && bcf.length === 4 ? [bcf[0], bcf[1], bcf[2], bcf[3]] : [1, 1, 1, 1],
       metallicFactor: pbr.metallicFactor ?? 1.0,
       roughnessFactor: pbr.roughnessFactor ?? 1.0,
-      emissiveFactor: ef && ef.length === 3 ? [ef[0], ef[1], ef[2]] : [0, 0, 0],
-      emissiveStrength: m.extensions?.KHR_materials_emissive_strength?.emissiveStrength ?? 1.0,
+      emissiveFactor: efVec,
+      emissiveStrength: rawEmiStrength ?? 1.0,
       normalScale: m.normalTexture?.scale ?? 1.0,
       occlusionStrength: m.occlusionTexture?.strength ?? 1.0,
       clearcoatFactor: m.extensions?.KHR_materials_clearcoat?.clearcoatFactor ?? 0.0,
@@ -465,6 +509,7 @@ export function parseGlb(buffer: ArrayBuffer): ParsedGlb {
       doubleSided: Boolean(m.doubleSided),
       alphaMode: m.alphaMode || 'OPAQUE',
       alphaCutoff: m.alphaCutoff ?? 0.5,
+      satinAmbientHack,
       baseColorTexture: pbr.baseColorTexture?.index ?? -1,
       metallicRoughnessTexture: pbr.metallicRoughnessTexture?.index ?? -1,
       normalTexture: m.normalTexture?.index ?? -1,
@@ -576,6 +621,22 @@ export function parseGlb(buffer: ArrayBuffer): ParsedGlb {
     };
   });
 
+  // Extract KHR_lights_punctual definitions
+  const rawLights = gltf.extensions?.KHR_lights_punctual?.lights || [];
+  const lights: GlbLight[] = rawLights.map(l => {
+    const t = l.type === 'spot' ? 'spot' : l.type === 'directional' ? 'directional' : 'point';
+    const c = l.color;
+    return {
+      name: l.name || '',
+      type: t,
+      color: c && c.length >= 3 ? [c[0], c[1], c[2]] : [1, 1, 1],
+      intensity: l.intensity ?? 1.0,
+      range: l.range !== undefined && l.range > 0 ? l.range : 0,
+      innerConeAngle: l.spot?.innerConeAngle ?? 0,
+      outerConeAngle: l.spot?.outerConeAngle ?? (Math.PI / 4),
+    };
+  });
+
   // Flatten node hierarchy parent-first
   const rawNodes = gltf.nodes || [];
   const sceneIdx = gltf.scene ?? 0;
@@ -593,11 +654,13 @@ export function parseGlb(buffer: ArrayBuffer): ParsedGlb {
     const t = nd.translation;
     const r = nd.rotation;
     const s = nd.scale;
+    const lightIdx = nd.extensions?.KHR_lights_punctual?.light;
     nodes.push({
       nodeIndex: ni,
       name: nd.name || '',
       mesh: nd.mesh ?? -1,
       skin: nd.skin ?? -1,
+      light: lightIdx !== undefined && lightIdx >= 0 && lightIdx < lights.length ? lightIdx : -1,
       parent: parentPos,
       translation: t && t.length === 3 ? [t[0], t[1], t[2]] : [0, 0, 0],
       rotation: r && r.length === 4 ? [r[0], r[1], r[2], r[3]] : [0, 0, 0, 1],
@@ -702,6 +765,7 @@ export function parseGlb(buffer: ArrayBuffer): ParsedGlb {
     nodes,
     nodeIndexToPos,
     skins,
+    lights,
     materials,
     textures,
     images,
@@ -778,6 +842,85 @@ export function evaluateAnimation(anim: GlbAnimation, timeSec: number): Map<numb
   return poses;
 }
 
+/**
+ * Pack up to `maxLights` glTF `KHR_lights_punctual` node lights into a flat
+ * Float32Array (`4 * vec4 = 16` floats per light) in viewer world space,
+ * converting photometric candela (`683 lm/W`) to scene-referred AgX radiance.
+ */
+export function packPunctualLights(
+  parsed: ParsedGlb,
+  worldMats: Float32Array[],
+  normScale: number,
+  out: Float32Array,
+  maxLights: number,
+): number {
+  out.fill(0);
+  if (!parsed.lights.length) return 0;
+  const attached: Array<{ nodePos: number; lightIdx: number; intensity: number }> = [];
+  for (let i = 0; i < parsed.nodes.length; i++) {
+    const li = parsed.nodes[i].light;
+    if (li >= 0 && parsed.lights[li]) {
+      attached.push({ nodePos: i, lightIdx: li, intensity: parsed.lights[li].intensity });
+    }
+  }
+  if (!attached.length) return 0;
+  if (attached.length > maxLights) {
+    attached.sort((a, b) => b.intensity - a.intensity);
+    attached.length = maxLights;
+  }
+  const scaleSq = normScale * normScale;
+  const softRad = 0.58 * normScale;
+  for (let idx = 0; idx < attached.length; idx++) {
+    const { nodePos, lightIdx } = attached[idx];
+    const l = parsed.lights[lightIdx];
+    const wm = worldMats[nodePos];
+    let dx = -wm[8], dy = -wm[9], dz = -wm[10];
+    const dl = Math.hypot(dx, dy, dz) || 1;
+    dx /= dl; dy /= dl; dz /= dl;
+
+    const base = idx * 16;
+    if (l.type === 'directional') {
+      out[base] = -dx; out[base + 1] = -dy; out[base + 2] = -dz; out[base + 3] = -1.0;
+      const rad = l.intensity > 25.0 ? l.intensity / 683.0 : l.intensity;
+      out[base + 4] = l.color[0]; out[base + 5] = l.color[1]; out[base + 6] = l.color[2]; out[base + 7] = rad;
+      out[base + 8] = dx; out[base + 9] = dy; out[base + 10] = dz; out[base + 11] = 2.0;
+      out[base + 12] = 0; out[base + 13] = 0; out[base + 14] = softRad; out[base + 15] = 0;
+    } else {
+      const pos = M4.transformPoint(wm, 0, 0, 0);
+      out[base] = pos[0];
+      out[base + 1] = pos[1];
+      out[base + 2] = pos[2];
+      out[base + 3] = l.range > 0 ? l.range * normScale : 0.0;
+
+      const cMax = Math.max(l.color[0], l.color[1], l.color[2], 1e-4);
+      const cMin = Math.min(l.color[0], l.color[1], l.color[2]);
+      const sat = (cMax - cMin) / cMax;
+      const isBroadWhiteOrCove = /ambient|covewash/i.test(l.name) || sat < 0.30;
+      const gain = isBroadWhiteOrCove ? 0.52 : 3.6;
+      const radWPerSr = (l.intensity > 25.0 ? l.intensity / 683.0 : l.intensity * 0.35) * gain;
+      out[base + 4] = l.color[0];
+      out[base + 5] = l.color[1];
+      out[base + 6] = l.color[2];
+      out[base + 7] = radWPerSr * scaleSq;
+
+      out[base + 8] = dx;
+      out[base + 9] = dy;
+      out[base + 10] = dz;
+      out[base + 11] = l.type === 'spot' ? 1.0 : 0.0;
+
+      const cosIn = Math.cos(l.innerConeAngle);
+      const cosOut = Math.cos(l.outerConeAngle);
+      const spotScale = 1.0 / Math.max(0.001, cosIn - cosOut);
+      const spotOffset = -cosOut * spotScale;
+      out[base + 12] = spotScale;
+      out[base + 13] = spotOffset;
+      out[base + 14] = softRad;
+      out[base + 15] = 0;
+    }
+  }
+  return attached.length;
+}
+
 export interface RigBoneInfo {
   nodeIndex: number;
   name: string;
@@ -785,16 +928,45 @@ export interface RigBoneInfo {
   isMuzzle: boolean;
 }
 
+export interface TurretGroupInfo {
+  id: string;
+  label: string;
+  yawNode: number;
+  pitchNodes: number[];
+  isAft: boolean;
+}
+
 export interface RigInfo {
   hasSkin: boolean;
   bones: RigBoneInfo[];
   turretYawNodes: number[];
   gunPitchNodes: number[];
+  turretGroups: TurretGroupInfo[];
   waistNodes: number[];
   steerFrontNodes: number[];
   steerMidNodes: number[];
   spinNodes: number[];
   muzzleNodes: number[];
+}
+
+function formatTurretLabel(boneName: string, index: number): string {
+  const lower = boneName.toLowerCase();
+  const base = lower
+    .replace(/^turret_?/i, '')
+    .replace(/_?yaw$/i, '')
+    .replace(/^(gun|barrel|mortar|rocket|pod|cannon)_?/i, '')
+    .replace(/_?pitch$/i, '')
+    .replace(/^_+|_+$/g, '');
+  if (!base) return `Turret ${index + 1}`;
+  if (base === 'fore' || base === 'front' || base === 'bow' || base === 'f') return 'Fore';
+  if (base === 'aft' || base === 'rear' || base === 'stern' || base === 'a') return 'Aft';
+  if (base === 'l' || base === 'left' || base === 'port') return 'Port';
+  if (base === 'r' || base === 'right' || base === 'stbd' || base === 'starboard') return 'Stbd';
+  return base
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
+    .join(' ');
 }
 
 export function inspectRig(parsed: ParsedGlb): RigInfo {
@@ -838,11 +1010,74 @@ export function inspectRig(parsed: ParsedGlb): RigInfo {
     }
   }
 
+  // Group turret yaw bones with their descendant gun pitch bones for independent multi-turret control
+  const boneByNode = new Map<number, RigBoneInfo>();
+  for (const b of bones) boneByNode.set(b.nodeIndex, b);
+
+  const turretGroups: TurretGroupInfo[] = [];
+  const groupByYawNode = new Map<number, TurretGroupInfo>();
+  for (let i = 0; i < turretYawNodes.length; i++) {
+    const yawNode = turretYawNodes[i];
+    const b = boneByNode.get(yawNode);
+    const name = b?.name || `turret_${i}`;
+    const grp: TurretGroupInfo = {
+      id: name,
+      label: formatTurretLabel(name, i),
+      yawNode,
+      pitchNodes: [],
+      isAft: /(^|_)(aft|rear|stern)($|_)/i.test(name),
+    };
+    turretGroups.push(grp);
+    groupByYawNode.set(yawNode, grp);
+  }
+
+  const orphanPitch: number[] = [];
+  for (const pNode of gunPitchNodes) {
+    let cur: number | undefined = pNode;
+    let owner: TurretGroupInfo | undefined;
+    let guard = 0;
+    while (cur !== undefined && cur >= 0 && guard++ < 32) {
+      const hit = groupByYawNode.get(cur);
+      if (hit) {
+        owner = hit;
+        break;
+      }
+      cur = boneByNode.get(cur)?.parentNodeIndex;
+    }
+    if (owner) {
+      owner.pitchNodes.push(pNode);
+    } else {
+      orphanPitch.push(pNode);
+    }
+  }
+  if (orphanPitch.length > 0 && turretGroups.length === 0) {
+    turretGroups.push({
+      id: 'gun_pitch',
+      label: 'Gun',
+      yawNode: -1,
+      pitchNodes: orphanPitch,
+      isAft: false,
+    });
+  } else if (orphanPitch.length > 0) {
+    for (let i = 0; i < orphanPitch.length; i++) {
+      const pNode = orphanPitch[i];
+      const name = boneByNode.get(pNode)?.name || `gun_${i}`;
+      turretGroups.push({
+        id: name,
+        label: formatTurretLabel(name, turretGroups.length),
+        yawNode: -1,
+        pitchNodes: [pNode],
+        isAft: /(^|_)(aft|rear|stern)($|_)/i.test(name),
+      });
+    }
+  }
+
   return {
     hasSkin: parsed.skins.length > 0 && bones.length > 0,
     bones,
     turretYawNodes,
     gunPitchNodes,
+    turretGroups,
     waistNodes,
     steerFrontNodes,
     steerMidNodes,

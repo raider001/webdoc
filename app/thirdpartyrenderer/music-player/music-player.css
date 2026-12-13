@@ -1,0 +1,297 @@
+.wd-mp {
+  border: 1px solid var(--border, #263449);
+  border-radius: var(--radius, .55rem);
+  background: linear-gradient(180deg, #0d1726 0%, #080f1a 100%);
+  color: #e6eef8;
+  overflow: hidden;
+  margin: 1rem 0;
+  user-select: none;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .34);
+}
+.wd-mp-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem 1rem;
+  padding: .85rem 1.05rem .7rem;
+  border-bottom: 1px solid rgba(56, 189, 248, .16);
+  background: rgba(6, 12, 22, .72);
+}
+.wd-mp-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: .2rem;
+  min-width: 0;
+}
+.wd-mp-kicker {
+  font-size: .68rem;
+  font-weight: 700;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: #38bdf8;
+}
+.wd-mp-album-title {
+  font-size: 1.02rem;
+  font-weight: 700;
+  color: #f8fafc;
+}
+.wd-mp-now {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem 1rem;
+  padding: .75rem 1.05rem .45rem;
+}
+.wd-mp-track-main {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  min-width: 0;
+}
+.wd-mp-num-pill {
+  padding: .18rem .48rem;
+  border-radius: .28rem;
+  background: rgba(56, 189, 248, .14);
+  border: 1px solid rgba(56, 189, 248, .42);
+  color: #7dd3fc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .75rem;
+  font-weight: 700;
+}
+.wd-mp-track-title {
+  font-size: .96rem;
+  font-weight: 700;
+  color: #f8fafc;
+}
+.wd-mp-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .38rem;
+}
+.wd-mp-tag {
+  padding: .16rem .48rem;
+  border-radius: .28rem;
+  background: rgba(15, 28, 46, .9);
+  border: 1px solid rgba(148, 163, 184, .24);
+  color: #b9cbe0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .71rem;
+}
+.wd-mp-tag-emerald {
+  background: rgba(16, 185, 129, .14);
+  border-color: rgba(16, 185, 129, .42);
+  color: #6ee7b7;
+}
+.wd-mp-stage {
+  position: relative;
+  padding: .25rem 1.05rem .55rem;
+}
+.wd-mp-canvas {
+  display: block;
+  width: 100%;
+  height: 86px;
+  border-radius: .38rem;
+  background: #060c16;
+  border: 1px solid #1b314b;
+  cursor: pointer;
+  touch-action: none;
+}
+.wd-mp-status {
+  margin-top: .38rem;
+  font-size: .76rem;
+  color: #fbbf24;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.wd-mp-status[hidden] {
+  display: none;
+}
+.wd-mp-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem 1rem;
+  padding: .45rem 1.05rem .75rem;
+  border-bottom: 1px solid #182b42;
+}
+.wd-mp-transport, .wd-mp-right-ctrls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .42rem;
+}
+.wd-mp-btn {
+  padding: .34rem .7rem;
+  border-radius: .32rem;
+  border: 1px solid #294668;
+  background: #0c1829;
+  color: #e2e8f0;
+  font: inherit;
+  font-size: .78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .12s ease, border-color .12s ease;
+}
+.wd-mp-btn:hover {
+  background: #132742;
+  border-color: #38bdf8;
+}
+.wd-mp-btn-primary {
+  background: linear-gradient(180deg, #0e9f6e 0%, #06694b 100%);
+  border-color: #34d399;
+  color: #ffffff;
+  min-width: 5.6rem;
+}
+.wd-mp-btn-primary:hover {
+  background: linear-gradient(180deg, #10b981 0%, #077d59 100%);
+  border-color: #6ee7b7;
+}
+.wd-mp-btn[aria-pressed="true"] {
+  background: #103254;
+  border-color: #38bdf8;
+  color: #f8fafc;
+}
+.wd-mp-btn:focus-visible, .wd-mp-vol:focus-visible, .wd-mp-row-btn:focus-visible, .wd-mp-dl:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+.wd-mp-clock {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .78rem;
+  color: #cbd5e1;
+  margin-left: .25rem;
+}
+.wd-mp-vol-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: .38rem;
+  font-size: .74rem;
+  color: #94a3b8;
+}
+.wd-mp-vol {
+  width: 5.2rem;
+  accent-color: #38bdf8;
+  cursor: pointer;
+}
+.wd-mp-dl {
+  padding: .3rem .6rem;
+  border-radius: .32rem;
+  border: 1px solid #233e5c;
+  background: #091322;
+  color: #7dd3fc;
+  text-decoration: none;
+  font-size: .74rem;
+  font-weight: 600;
+}
+.wd-mp-dl:hover {
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+.wd-mp-details {
+  border-bottom: 1px solid #182b42;
+  background: #07101c;
+  font-size: .79rem;
+}
+.wd-mp-details summary {
+  padding: .5rem 1.05rem;
+  cursor: pointer;
+  color: #93c5fd;
+  font-weight: 600;
+}
+.wd-mp-details-body {
+  padding: .15rem 1.05rem .75rem;
+  color: #cbd5e1;
+  line-height: 1.5;
+  user-select: text;
+}
+.wd-mp-prompt {
+  margin: .35rem 0 0;
+  padding: .55rem .75rem;
+  border-radius: .32rem;
+  background: #050b14;
+  border: 1px solid #1b314b;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .74rem;
+  color: #94a3b8;
+  white-space: pre-wrap;
+}
+.wd-mp-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.wd-mp-list[hidden] {
+  display: none;
+}
+.wd-mp-row-btn {
+  display: grid;
+  grid-template-columns: 2.4rem minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: .65rem;
+  width: 100%;
+  padding: .56rem 1.05rem;
+  border: 0;
+  border-bottom: 1px solid rgba(28, 51, 78, .65);
+  background: transparent;
+  color: #dbe7f5;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background .1s ease;
+}
+.wd-mp-row-btn:last-child {
+  border-bottom: 0;
+}
+.wd-mp-row-btn:hover {
+  background: rgba(20, 39, 64, .65);
+}
+.wd-mp-row-btn[aria-current="true"] {
+  background: rgba(15, 51, 86, .75);
+}
+.wd-mp-row-idx {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .75rem;
+  color: #64748b;
+}
+.wd-mp-row-btn[aria-current="true"] .wd-mp-row-idx {
+  color: #34d399;
+  font-weight: 700;
+}
+.wd-mp-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: .1rem;
+  min-width: 0;
+}
+.wd-mp-row-name {
+  font-size: .86rem;
+  font-weight: 600;
+  color: #f1f5f9;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wd-mp-row-sub {
+  font-size: .73rem;
+  color: #8ba2bd;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wd-mp-row-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .72rem;
+  color: #7dd3fc;
+  white-space: nowrap;
+}
+.wd-mp-row-dur {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .74rem;
+  color: #94a3b8;
+  min-width: 3.1rem;
+  text-align: right;
+}
