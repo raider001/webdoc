@@ -22,13 +22,14 @@ import time
 import sqlite3
 import threading
 import hashlib
+import urllib.parse
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
 
 import webdoc_access
 
-SCHEMA_VERSION = 16  # rebuild once: extract code-snippet asset references alongside model-viewer/music-player for doc_asset ACLs
+SCHEMA_VERSION = 17  # rebuild once: index /api/assets/* and /api/snippets/file?src=* refs for doc_asset ACLs
 
 # ---- extraction regexes (ported from the client) ---------------------------
 META_RE = re.compile(r'^﻿?\s*<!--\s*meta\b(?!\s+(?:start|end)\b)(.*?)-->\s*', re.I | re.S)
@@ -786,6 +787,29 @@ class Index:
                 tgt = resolve_req_ref(v['raw'], comp, None, req_ids)
                 if tgt and tgt in req_meta:
                     c.execute('INSERT INTO req_verified_by(req_id,test_id) VALUES(?,?)', (tgt, tid))
+        def _asset_path_from_ref(from_id, raw_ref):
+            ref = str(raw_ref or '').strip()
+            if not ref:
+                return ''
+            hi = ref.find('#')
+            if hi >= 0:
+                ref = ref[:hi]
+            if ref.startswith('/api/assets/'):
+                tail = ref[len('/api/assets/'):].split('?', 1)[0].strip('/')
+                if tail and not tail.startswith('uploads/'):
+                    return urllib.parse.unquote(tail)
+                return ''
+            if ref.startswith('/api/snippets/file'):
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(ref).query)
+                src_v = (qs.get('src') or [''])[0].strip().strip('/')
+                return urllib.parse.unquote(src_v) if src_v else ''
+            no_q = ref.split('?', 1)[0]
+            if no_q.startswith('/docs/'):
+                return urllib.parse.unquote(no_q[len('/docs/'):].strip('/'))
+            if no_q and not no_q.startswith('/'):
+                return urllib.parse.unquote(join_doc_path(from_id, no_q).strip('/'))
+            return ''
+
         # page links -> doc_link_edge (internal resolved, or external URL)
         for r in c.execute('SELECT from_id, raw, is_scheme FROM page_link'):
             raw = r['raw']
@@ -800,16 +824,14 @@ class Index:
                 if tgt and tgt != r['from_id']:
                     c.execute('INSERT INTO doc_link_edge(from_id,to_id,ext_url) VALUES(?,?,?)', (r['from_id'], tgt, None))
                 elif not tgt:
-                    # Not another document: an image, a report, some other file in
-                    # the library. Record WHICH page points at it, resolved the same
-                    # way the browser resolves an <img src> (doclinks.resolveResourceUrl),
-                    # so a request for the file can be judged by the pages that use it.
-                    ref = raw[:hi] if hi >= 0 else raw
-                    if ref and (not ref.startswith('/') or ref.startswith('/docs/')):
-                        path = ref[len('/docs/'):] if ref.startswith('/docs/') else join_doc_path(r['from_id'], ref)
-                        if path:
-                            c.execute('INSERT INTO doc_asset(path_lc,doc_id) VALUES(?,?)',
-                                      (path.lower(), r['from_id']))
+                    # Not another document: an image, a script, a report, some other file in
+                    # the library. Record WHICH page points at it, resolved via /docs/,
+                    # /api/assets/, /api/snippets/file, or relative path so requests for
+                    # the file can be judged by the pages that use it.
+                    path = _asset_path_from_ref(r['from_id'], raw)
+                    if path:
+                        c.execute('INSERT INTO doc_asset(path_lc,doc_id) VALUES(?,?)',
+                                  (path.lower(), r['from_id']))
         for r in c.execute('SELECT from_id, raw, specs_json FROM section_page_link'):
             raw = r['raw']
             hi = raw.find('#')
@@ -817,12 +839,10 @@ class Index:
             clean_doc = re.sub(r'/+$', '', re.sub(r'\.md$', '', clean, flags=re.I))
             if resolve_doc_id(clean_doc, r['from_id'], ids, ids_lc):
                 continue
-            ref = clean
-            if ref and (not ref.startswith('/') or ref.startswith('/docs/')):
-                path = ref[len('/docs/'):] if ref.startswith('/docs/') else join_doc_path(r['from_id'], ref)
-                if path:
-                    c.execute('INSERT INTO doc_section_asset(path_lc,doc_id,specs_json) VALUES(?,?,?)',
-                              (path.lower(), r['from_id'], r['specs_json']))
+            path = _asset_path_from_ref(r['from_id'], raw)
+            if path:
+                c.execute('INSERT INTO doc_section_asset(path_lc,doc_id,specs_json) VALUES(?,?,?)',
+                          (path.lower(), r['from_id'], r['specs_json']))
         self._recompute_access(c, ids)
 
     # -- effective access: propagate declared ACLs down the `next` graph --

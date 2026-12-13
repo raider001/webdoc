@@ -21,6 +21,7 @@ import { documentFingerprint } from './reader-fingerprint.js';
 import { captureReadingPosition } from './reader-position.js';
 import { plainTables } from './widgets/plain-table.js';
 import { isReadOnly } from './policy.js';
+import { projectUrl } from './project.js';
 
 import type { Doc } from './catalog.js';
 import type { TocEntry } from './numbering.js';
@@ -305,7 +306,9 @@ async function resolveLinks(article: HTMLElement, baseId: string): Promise<void>
   // undone by the component's next update, and the listeners attached here would
   // outlive the node they were bound to. A component that renders links is
   // responsible for its own routing.
-  const anchors = [...article.querySelectorAll('a[href]')].filter(a => !a.closest('.wd-mounted,[data-reader-retained]')) as HTMLAnchorElement[];
+  const anchors = [...article.querySelectorAll('a[href]')].filter(
+    a => !a.closest('.wd-mounted,.wd-snippet,.wd-bundle,[data-reader-retained]')
+  ) as HTMLAnchorElement[];
   anchors.forEach(a => {
     const raw = a.getAttribute('href') || '';
     if (!raw) return;
@@ -318,6 +321,16 @@ async function resolveLinks(article: HTMLElement, baseId: string): Promise<void>
       return;
     }
     if (raw.startsWith('#/')) return;                           // already an app route
+    if (/^\/api\/(?:assets\/|bundles\/download(?:\?|$)|snippets\/file(?:\?|$))/i.test(raw)) {
+      a.setAttribute('href', projectUrl(raw));
+      if (/^\/api\/bundles\/download\b/i.test(raw) || /[?&](?:download|raw)=1(?:&|$)/i.test(raw)) {
+        if (!a.hasAttribute('download')) a.setAttribute('download', '');
+      }
+      return;
+    }
+    if (raw.startsWith('/docs/') && !/\.md(?:[?#]|$)/i.test(raw)) {
+      return;                                                   // explicit static non-Markdown asset link
+    }
     if (raw.startsWith('#')) {                                  // in-page anchor
       const id = decodeURIComponent(raw.slice(1));
       a.addEventListener('click', ev => {
@@ -350,6 +363,16 @@ async function resolveLinks(article: HTMLElement, baseId: string): Promise<void>
         const t = mustEl('content').querySelector('#' + cssEsc(decodeURIComponent(frag)));
         if (t) t.scrollIntoView({ block: 'start' });
       }, 140));
+    } else if (/\.(?:svg|png|jpe?g|gif|webp|pdf|mp3|ogg|wav|flac|m4a|glb|csv|json|txt)$/i.test(path)) {
+      const assetUrl = resolveResourceUrl(baseId, path);
+      if (assetUrl) {
+        a.setAttribute('href', assetUrl);
+      } else {
+        a.classList.add('doc-link-broken');
+        a.title = 'Unresolved link';
+        a.setAttribute('href', '#');
+        a.addEventListener('click', ev => ev.preventDefault());
+      }
     } else {
       a.classList.add('doc-link-broken');
       a.title = 'Unresolved link';
