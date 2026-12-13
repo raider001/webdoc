@@ -22,6 +22,7 @@ import re
 import urllib.parse
 
 import webdoc_access
+import webdoc_assets
 import webdoc_auth
 import webdoc_index
 import webdoc_tokens
@@ -29,7 +30,7 @@ from webdoc_parse_worker import ParserBusyError
 
 
 PROTOCOL_VERSION = "2025-03-26"
-SERVER_INFO = {"name": "webdocs-mcp", "version": "1.0.0"}
+SERVER_INFO = {"name": "webdocs-mcp", "version": "1.1.0"}
 MAX_MCP_BODY = 4 * 1024 * 1024
 HISTORY_DIR = ".webdoc-history"
 TRASH_DIR = ".webdoc-trash"
@@ -98,9 +99,15 @@ def _update_meta_access(raw_text, access_obj):
 def _all_tool_specs():
     return [
         {
+            "name": "get_capabilities",
+            "scope": "docs:read",
+            "description": "Discover WebDocs server capabilities: enabled widget plugins, allowed asset extensions, size/rate limits, and streaming/chunked binary upload endpoints.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+        {
             "name": "list_projects",
             "scope": "docs:read",
-            "description": "List WebDocs projects and mounted sources accessible to this token.",
+            "description": "List WebDocs projects, mounted sources, and server capabilities accessible to this token.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         },
         {
@@ -262,7 +269,7 @@ def _all_tool_specs():
         },
         {
             "name": "upload_image",
-            "scope": "images:write",
+            "scopes": ("images:write", "assets:write"),
             "writable": True,
             "description": "Upload a base64-encoded PNG, JPEG, GIF, or WebP image beside an allowed document.",
             "inputSchema": {
@@ -273,6 +280,81 @@ def _all_tool_specs():
                     "base64Data": {"type": "string", "description": "Base64-encoded raster image bytes"},
                 },
                 "required": ["doc", "base64Data"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "upload_asset",
+            "scopes": ("assets:write", "docs:write"),
+            "writable": True,
+            "description": "Path-preserving upload for validated rich-media assets (.png, .jpg, .gif, .webp, sanitized .svg, .glb, .mp3, etc.) with SHA-256 skip-if-identical idempotency. For large binaries exceeding maxInlineAssetBytes, use streaming PUT /api/assets/{source}/{path} or chunked POST /api/assets/uploads with the same Bearer token.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "source": {"type": "string", "description": "Optional source name if not prefixed in path"},
+                    "path": {"type": "string", "description": "Target asset path like 'Docs/models/unit/mesh.glb' (or relative path when source is set)"},
+                    "base64Data": {"type": "string", "description": "Base64-encoded asset bytes (may be omitted when probing skipIfIdentical with sha256)"},
+                    "sha256": {"type": "string", "description": "Optional 64-hex SHA-256 of raw bytes for integrity check and skipIfIdentical"},
+                    "skipIfIdentical": {"type": "boolean", "default": True},
+                    "overwrite": {"type": "boolean", "default": True},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "stat_asset",
+            "scope": "docs:read",
+            "description": "Check existence, byte size, SHA-256, and URL for one asset (`path`) or a batch of up to 500 assets (`paths`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "source": {"type": "string"},
+                    "path": {"type": "string", "description": "Single asset path like 'Docs/symbols/unit.svg'"},
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "maxItems": 500,
+                        "description": "Batch of up to 500 asset paths",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "list_assets",
+            "scope": "docs:read",
+            "description": "List accessible non-Markdown assets under a source or folder path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "source": {"type": "string"},
+                    "path": {"type": "string", "default": ""},
+                    "recursive": {"type": "boolean", "default": False},
+                    "extensions": {"type": "array", "items": {"type": "string"}},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 200},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "delete_asset",
+            "scopes": ("assets:delete", "docs:delete"),
+            "writable": True,
+            "description": "Delete a non-Markdown asset inside a mounted source (optionally guarded by expectedSha256).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "source": {"type": "string"},
+                    "path": {"type": "string"},
+                    "expectedSha256": {"type": "string"},
+                },
+                "required": ["path"],
                 "additionalProperties": False,
             },
         },
@@ -400,7 +482,8 @@ def _all_tool_specs():
 
 def _tool_visible(spec, handler, token):
     cfg = handler.config["auth"]
-    if not token.has_scope(spec["scope"]):
+    req_scopes = spec.get("scopes") or (spec["scope"],)
+    if not any(token.has_scope(sc) for sc in req_scopes):
         return False
     if spec.get("writable") and handler.config.get("readOnly"):
         return False
@@ -485,6 +568,115 @@ def _resolve_doc_target(handler, token, raw_id, must_exist=True):
     return (src, rel_md, fspath, doc_id), None
 
 
+def _clean_acl_list(val):
+    if val is None:
+        return None
+    return [x for x in val if x not in webdoc_access.UNPARSABLE]
+
+
+def _capabilities_payload(handler, token):
+    root_cfg = type(handler).config
+    assets_cfg = root_cfg.get("assets") or webdoc_assets.parse_assets_config(None)
+    mcp_cfg = root_cfg.get("mcp") or {}
+    return {
+        "protocolVersion": PROTOCOL_VERSION,
+        "serverInfo": SERVER_INFO,
+        "readOnly": bool(root_cfg.get("readOnly", False)),
+        "plugins": list(root_cfg.get("plugins") or []),
+        "assets": {
+            "allowedExtensions": list(assets_cfg["allowedExtensions"]),
+            "maxAssetBytes": int(assets_cfg["maxAssetBytes"]),
+            "maxInlineAssetBytes": int(assets_cfg["maxInlineAssetBytes"]),
+            "maxChunkBytes": int(assets_cfg["maxChunkBytes"]),
+            "maxSvgBytes": int(assets_cfg["maxSvgBytes"]),
+            "maxSourceDiskBytes": int(root_cfg.get("maxSourceDiskBytes", 512 * 1024 * 1024)),
+            "directUploadEndpoint": {
+                "method": "PUT",
+                "pathTemplate": "/api/assets/{source}/{path}",
+                "auth": "Authorization: Bearer <token>",
+                "headers": [
+                    "X-WebDoc-Expected-SHA256",
+                    "X-WebDoc-Skip-If-Identical",
+                    "X-WebDoc-Overwrite",
+                ],
+            },
+            "chunkedUploadEndpoints": {
+                "init": "POST /api/assets/uploads",
+                "chunk": "PUT /api/assets/uploads/{uploadId}?offset={offset}",
+                "complete": "POST /api/assets/uploads/{uploadId}/complete",
+                "abort": "DELETE /api/assets/uploads/{uploadId}",
+            },
+            "statEndpoint": {
+                "method": "GET",
+                "pathTemplate": "/api/assets/{source}/{path}",
+            },
+            "supportsRangeRequests": True,
+            "supportsSkipIfIdentical": True,
+        },
+        "mcp": {
+            "maxCallsPerMinute": int(mcp_cfg.get("maxCallsPerMinute", 120)),
+            "maxWritesPerHour": int(mcp_cfg.get("maxWritesPerHour", 120)),
+            "maxAssetUploadsPerHour": int(mcp_cfg.get("maxAssetUploadsPerHour", 1000)),
+            "maxDeletesPerHour": int(mcp_cfg.get("maxDeletesPerHour", 20)),
+        },
+        "token": {
+            "scopes": sorted(token.scopes),
+            "projects": sorted(token.projects) if token.projects else None,
+            "sources": sorted(token.sources) if token.sources else None,
+            "pathPrefixes": list(token.path_prefixes),
+        },
+    }
+
+
+def _qualify_asset_path(raw_path, source_arg=None):
+    clean = str(raw_path or "").replace("\\", "/").strip().strip("/")
+    src = str(source_arg or "").strip().strip("/")
+    if src and clean and not clean.startswith(src + "/"):
+        return src + "/" + clean
+    return clean
+
+
+def _stat_one_asset(handler, token, raw_path):
+    from serve import safe_join, blocked_path, ALLOWED_DOC_EXTS, content_type as _content_type
+    clean = str(raw_path or "").replace("\\", "/").strip().strip("/")
+    if not clean or "/" not in clean:
+        return {"path": clean, "exists": False, "error": "invalid asset path"}
+    src_name, _, rel = clean.partition("/")
+    rel = rel.strip("/")
+    if not src_name or not rel or any(seg in ("", ".", "..") or seg.startswith(".") for seg in rel.split("/")):
+        return {"path": clean, "exists": False}
+    if not token.allows_path(src_name + "/" + rel):
+        return {"path": src_name + "/" + rel, "exists": False}
+    src = handler._source(src_name)
+    if not src or blocked_path(src, rel):
+        return {"path": src_name + "/" + rel, "exists": False}
+    fspath = safe_join(src["path"], rel)
+    if not fspath or not os.path.isfile(fspath):
+        return {"path": src_name + "/" + rel, "exists": False}
+    ext = os.path.splitext(fspath)[1].lower()
+    if ext == ".md" or ext not in ALLOWED_DOC_EXTS:
+        return {"path": src_name + "/" + rel, "exists": False}
+    if not handler._asset_readable(src_name, rel):
+        return {"path": src_name + "/" + rel, "exists": False}
+    try:
+        digest, size = webdoc_assets.sha256_file(fspath)
+        mtime = int(os.path.getmtime(fspath))
+    except OSError:
+        return {"path": src_name + "/" + rel, "exists": False}
+    url = "/docs/" + urllib.parse.quote(src_name) + "/" + "/".join(
+        urllib.parse.quote(seg) for seg in rel.split("/")
+    )
+    return {
+        "path": src_name + "/" + rel,
+        "exists": True,
+        "size": size,
+        "sha256": digest,
+        "mtime": mtime,
+        "contentType": _content_type(fspath),
+        "url": url,
+    }
+
+
 def _read_doc_payload(handler, src, fspath, doc_id):
     vis = handler.gate.visibility(doc_id)
     if vis == webdoc_access.HIDDEN:
@@ -510,6 +702,15 @@ def _read_doc_payload(handler, src, fspath, doc_id):
         text = raw.decode("utf-8-sig", "replace")
         served_bytes = raw
     eff = handler.gate.eff(doc_id)
+    raw_read = eff.get("read")
+    clean_read = _clean_acl_list(raw_read)
+    clean_write = _clean_acl_list(eff.get("write"))
+    clean_read_users = _clean_acl_list(eff.get("readUsers"))
+    clean_write_users = _clean_acl_list(eff.get("writeUsers"))
+    admins_only = bool(
+        (raw_read is not None and not clean_read and not clean_read_users)
+        or (eff.get("hidden") and clean_read is None and clean_read_users is None)
+    )
     can_write = (
         not handler.config.get("readOnly")
         and not src.get("readOnly")
@@ -523,10 +724,15 @@ def _read_doc_payload(handler, src, fspath, doc_id):
         "redactedSections": redacted_count,
         "canWrite": can_write,
         "effectiveAccess": {
-            "read": list(eff.get("read") or []) if eff.get("read") is not None else None,
-            "write": list(eff.get("write") or []) if eff.get("write") is not None else None,
+            "read": clean_read,
+            "write": clean_write,
+            "readUsers": clean_read_users,
+            "writeUsers": clean_write_users,
             "hidden": bool(eff.get("hidden")),
             "explicit": bool(eff.get("explicit")),
+            "adminsOnly": admins_only,
+            "inheritedFrom": list(eff.get("inheritedFrom") or ()),
+            "domainFrom": list(eff.get("domainFrom") or ()),
         },
         "untrustedDocumentContent": True,
         "content": text,
@@ -544,13 +750,19 @@ def _dispatch_tool(handler, token, name, args):
     if not _tool_visible(spec, handler, token):
         return _tool_err("token or account lacks permission for tool '%s'" % name, 403), "deny"
 
-    # Per-token write/delete/run rate limits (blast-radius guard).
+    # Per-token write/asset/delete/run rate limits (blast-radius guard).
     if name in ("create_doc", "write_doc", "patch_doc", "update_doc_access", "upload_image"):
         if handler.mcp_write_limiter is not None:
             wait = handler.mcp_write_limiter.hit_or_limit("mcpw:" + token.id)
             if wait:
                 return _tool_err("MCP write rate limit exceeded; retry in %ds" % wait, 429), "deny"
-    elif name == "delete_doc":
+    elif name == "upload_asset":
+        lim = getattr(handler, "mcp_asset_limiter", None)
+        if lim is not None:
+            wait = lim.hit_or_limit("mcpa:" + token.id)
+            if wait:
+                return _tool_err("MCP asset upload rate limit exceeded; retry in %ds" % wait, 429), "deny"
+    elif name in ("delete_doc", "delete_asset"):
         if handler.mcp_delete_limiter is not None:
             wait = handler.mcp_delete_limiter.hit_or_limit("mcpd:" + token.id)
             if wait:
@@ -561,10 +773,15 @@ def _dispatch_tool(handler, token, name, args):
             if wait:
                 return _tool_err("MCP test-run rate limit exceeded; retry in %ds" % wait, 429), "deny"
 
+    if name == "get_capabilities":
+        return _tool_ok(_capabilities_payload(handler, token)), "allow"
+
     # Resolve project context.
     src_hint = args.get("source")
     if not src_hint:
         doc_ref = args.get("id") or args.get("doc") or args.get("path") or ""
+        if not doc_ref and isinstance(args.get("paths"), list) and args["paths"]:
+            doc_ref = args["paths"][0]
         if isinstance(doc_ref, str) and "/" in doc_ref.strip("/"):
             src_hint = doc_ref.strip("/").split("/", 1)[0]
         elif isinstance(doc_ref, str) and doc_ref.strip("/"):
@@ -592,7 +809,7 @@ def _dispatch_tool(handler, token, name, args):
                     for s in p["sources"] if token.allows_source(s["name"])
                 ],
             })
-        return _tool_ok({"projects": out}), "allow"
+        return _tool_ok({"projects": out, "capabilities": _capabilities_payload(handler, token)}), "allow"
 
     ok_proj, proj_err = _select_mcp_project(handler, token, args.get("project"), src_hint)
     if not ok_proj:
@@ -852,6 +1069,200 @@ def _dispatch_tool(handler, token, name, args):
             return _tool_err(payload.get("error", "upload failed"), code, payload), "deny"
         return _tool_ok(payload), "allow"
 
+    # ---- Path-preserving asset tools ---------------------------------------
+    if name == "upload_asset":
+        asset_path = _qualify_asset_path(args.get("path"), args.get("source"))
+        if not asset_path or "/" not in asset_path:
+            return _tool_err("path must be '<source>/<relative-path>' (or pass source + path)", 400), "deny"
+        if not token.allows_path(asset_path):
+            return _tool_err("token path restriction denies asset upload for '%s'" % asset_path, 403), "deny"
+        assets_cfg = handler.config.get("assets") or webdoc_assets.parse_assets_config(None)
+        exp_sha = str(args.get("sha256") or "").strip()
+        skip_identical = bool(args.get("skipIfIdentical", True))
+        overwrite = bool(args.get("overwrite", True))
+        b64 = args.get("base64Data")
+
+        # Probe-and-skip fast path when caller supplies sha256 without base64Data.
+        if (b64 is None or b64 == "") and exp_sha and skip_identical:
+            resolved, err = handler._resolve_asset_write_target(asset_path, check_ext=True)
+            if err:
+                return _tool_err(err[1].get("error", "upload refused"), err[0], err[1]), "deny"
+            src, rel, fspath, _ext = resolved
+            norm_sha = webdoc_assets.normalize_sha256(exp_sha)
+            if not norm_sha:
+                return _tool_err("invalid sha256 (expected 64 lowercase hex characters)", 400), "deny"
+            if os.path.isfile(fspath):
+                cur_sha, cur_size = webdoc_assets.sha256_file(fspath)
+                if cur_sha == norm_sha:
+                    from serve import content_type as _content_type
+                    url = "/docs/" + urllib.parse.quote(src["name"]) + "/" + "/".join(
+                        urllib.parse.quote(seg) for seg in rel.split("/")
+                    )
+                    return _tool_ok({
+                        "ok": True, "path": src["name"] + "/" + rel, "url": url,
+                        "size": cur_size, "sha256": cur_sha, "contentType": _content_type(fspath),
+                        "created": False, "unchanged": True, "skipped": True,
+                    }), "allow"
+            return _tool_err("asset does not match sha256; supply base64Data or upload via HTTP /api/assets", 400), "deny"
+
+        if not isinstance(b64, str) or not b64:
+            return _tool_err("base64Data is required", 400), "deny"
+        max_inline = int(assets_cfg["maxInlineAssetBytes"])
+        if len(b64) > ((max_inline * 4) // 3) + 64:
+            src_p, _, rel_p = asset_path.partition("/")
+            direct_url = "/api/assets/" + urllib.parse.quote(src_p) + "/" + "/".join(
+                urllib.parse.quote(seg) for seg in rel_p.split("/")
+            )
+            return _tool_err(
+                "inline base64Data exceeds maxInlineAssetBytes (%d bytes); use streaming HTTP upload instead" % max_inline,
+                413,
+                {
+                    "maxInlineAssetBytes": max_inline,
+                    "maxAssetBytes": int(assets_cfg["maxAssetBytes"]),
+                    "directUploadUrl": direct_url,
+                    "chunkedUploadStartUrl": "/api/assets/uploads",
+                },
+            ), "deny"
+        try:
+            raw_bytes = base64.b64decode(b64, validate=True)
+        except Exception:
+            return _tool_err("invalid base64Data", 400), "deny"
+        if len(raw_bytes) > max_inline:
+            src_p, _, rel_p = asset_path.partition("/")
+            direct_url = "/api/assets/" + urllib.parse.quote(src_p) + "/" + "/".join(
+                urllib.parse.quote(seg) for seg in rel_p.split("/")
+            )
+            return _tool_err(
+                "decoded asset exceeds maxInlineAssetBytes (%d bytes); use streaming HTTP upload instead" % max_inline,
+                413,
+                {
+                    "maxInlineAssetBytes": max_inline,
+                    "maxAssetBytes": int(assets_cfg["maxAssetBytes"]),
+                    "directUploadUrl": direct_url,
+                    "chunkedUploadStartUrl": "/api/assets/uploads",
+                },
+            ), "deny"
+        code, payload = handler._save_asset_bytes_core(
+            asset_path, raw_bytes,
+            expected_sha256=exp_sha,
+            skip_if_identical=skip_identical,
+            overwrite=overwrite,
+        )
+        if code not in (200, 201):
+            return _tool_err(payload.get("error", "upload failed"), code, payload), "deny"
+        return _tool_ok(payload), "allow"
+
+    if name == "stat_asset":
+        src_arg = args.get("source")
+        batch = args.get("paths")
+        if isinstance(batch, list):
+            if len(batch) > 500:
+                return _tool_err("paths batch exceeds maximum of 500 items", 400), "deny"
+            items = [_stat_one_asset(handler, token, _qualify_asset_path(p, src_arg)) for p in batch]
+            return _tool_ok({"items": items}), "allow"
+        single = _qualify_asset_path(args.get("path"), src_arg)
+        if not single or "/" not in single:
+            return _tool_err("path (or paths array) is required", 400), "deny"
+        return _tool_ok(_stat_one_asset(handler, token, single)), "allow"
+
+    if name == "list_assets":
+        from serve import safe_join, blocked_path, ALLOWED_DOC_EXTS, content_type as _content_type
+        raw_p = _qualify_asset_path(args.get("path") or "", args.get("source"))
+        if not raw_p:
+            # Default to the first permitted source in the selected project.
+            first_src = next((s["name"] for s in handler.config["sources"] if token.allows_source(s["name"])), None)
+            if not first_src:
+                return _tool_ok({"path": "", "total": 0, "offset": 0, "limit": 200, "hasMore": False, "items": []}), "allow"
+            raw_p = first_src
+        src_name, _, sub_rel = raw_p.partition("/")
+        sub_rel = sub_rel.strip("/")
+        if not token.allows_source(src_name):
+            return _tool_err("token does not allow source '%s'" % src_name, 403), "deny"
+        src = handler._source(src_name)
+        if not src or (sub_rel and blocked_path(src, sub_rel)):
+            return _tool_err("path not found", 404), "deny"
+        base_dir = safe_join(src["path"], sub_rel) if sub_rel else os.path.realpath(src["path"])
+        if not base_dir or not os.path.isdir(base_dir):
+            return _tool_err("folder not found", 404), "deny"
+        recursive = bool(args.get("recursive", False))
+        limit = max(1, min(1000, int(args.get("limit") or 200)))
+        offset = max(0, int(args.get("offset") or 0))
+        ext_filter = None
+        if isinstance(args.get("extensions"), list) and args["extensions"]:
+            ext_filter = {
+                ("." + str(e).strip().lower().lstrip("."))
+                for e in args["extensions"] if str(e or "").strip()
+            }
+        found = []
+        src_root = os.path.realpath(src["path"])
+
+        def _collect_dir(fsdir, rel_prefix):
+            try:
+                names = sorted(os.listdir(fsdir), key=str.lower)
+            except OSError:
+                return
+            for fn in names:
+                if fn.startswith("."):
+                    continue
+                child_rel = (rel_prefix + "/" + fn).strip("/")
+                if blocked_path(src, child_rel):
+                    continue
+                full = safe_join(src_root, child_rel)
+                if not full:
+                    continue
+                if os.path.isdir(full):
+                    if recursive:
+                        _collect_dir(full, child_rel)
+                    continue
+                if not os.path.isfile(full):
+                    continue
+                ext = os.path.splitext(fn)[1].lower()
+                if ext == ".md" or ext not in ALLOWED_DOC_EXTS:
+                    continue
+                if ext_filter is not None and ext not in ext_filter:
+                    continue
+                asset_id = src_name + "/" + child_rel
+                if not token.allows_path(asset_id):
+                    continue
+                if not handler._asset_readable(src_name, child_rel):
+                    continue
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                url = "/docs/" + urllib.parse.quote(src_name) + "/" + "/".join(
+                    urllib.parse.quote(seg) for seg in child_rel.split("/")
+                )
+                found.append({
+                    "path": asset_id,
+                    "size": int(st.st_size),
+                    "mtime": int(st.st_mtime),
+                    "contentType": _content_type(full),
+                    "url": url,
+                })
+
+        _collect_dir(base_dir, sub_rel)
+        page = found[offset:offset + limit]
+        return _tool_ok({
+            "path": raw_p,
+            "total": len(found),
+            "offset": offset,
+            "limit": limit,
+            "hasMore": (offset + len(page)) < len(found),
+            "items": page,
+        }), "allow"
+
+    if name == "delete_asset":
+        asset_path = _qualify_asset_path(args.get("path"), args.get("source"))
+        if not asset_path or "/" not in asset_path:
+            return _tool_err("path must be '<source>/<relative-path>' (or pass source + path)", 400), "deny"
+        if not token.allows_path(asset_path):
+            return _tool_err("token path restriction denies delete for '%s'" % asset_path, 403), "deny"
+        code, payload = handler._delete_asset_core(asset_path, expected_sha256=str(args.get("expectedSha256") or ""))
+        if code != 200:
+            return _tool_err(payload.get("error", "delete failed"), code, payload), "deny"
+        return _tool_ok(payload), "allow"
+
     # ---- Soft-delete & Trash restore ---------------------------------------
     if name == "delete_doc":
         resolved, err = _resolve_doc_target(handler, token, args.get("id"), must_exist=True)
@@ -1017,7 +1428,12 @@ def handle_mcp_request(handler):
         handler._drain_early_body()
         return handler._json(415, {"error": "Content-Type must be application/json"})
 
-    msg = handler._read_json(MAX_MCP_BODY)
+    assets_cfg = handler.config.get("assets") or webdoc_assets.parse_assets_config(None)
+    max_mcp_body = max(
+        MAX_MCP_BODY,
+        min(48 * 1024 * 1024, ((int(assets_cfg["maxInlineAssetBytes"]) * 4) // 3) + 262144),
+    )
+    msg = handler._read_json(max_mcp_body)
     if msg is None:
         return handler._json(400, _rpc_error(None, -32700, "Parse error"))
 

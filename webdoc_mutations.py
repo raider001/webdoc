@@ -10,6 +10,7 @@ import urllib.parse
 import uuid
 
 import webdoc_access
+import webdoc_assets
 import webdoc_auth
 import webdoc_domains
 import webdoc_index
@@ -544,8 +545,13 @@ class MutationHandler:
         return existed, revision
 
     def _put(self):
-        """Write a document (PUT /docs/<source>/<path>.md) or results sidecar."""
+        """Write a document (PUT /docs/<source>/<path>.md), results sidecar, or binary asset."""
         path = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
+        if path.startswith("/api/assets/uploads/"):
+            uid = path[len("/api/assets/uploads/"):].strip("/")
+            return self._asset_upload_chunk(uid)
+        if path.startswith("/api/assets/"):
+            return self._asset_put_stream(path[len("/api/assets/"):])
         if not self._guard_mutation():
             return
         if path.startswith("/api/tests/"):
@@ -791,8 +797,13 @@ class MutationHandler:
         return trash_id
 
     def _delete(self):
-        """Delete a document (soft-delete to `.webdoc-trash/`) or revoke an API token."""
+        """Delete a document (soft-delete to `.webdoc-trash/`), asset, upload session, or API token."""
         path = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
+        if path.startswith("/api/assets/uploads/"):
+            uid = path[len("/api/assets/uploads/"):].strip("/")
+            return self._asset_upload_abort(uid)
+        if path.startswith("/api/assets/"):
+            return self._asset_delete(path[len("/api/assets/"):])
         if not self._guard_mutation():
             return
         if path.startswith("/api/auth/tokens/"):
@@ -1632,3 +1643,559 @@ class MutationHandler:
             return self._json(404, {"error": "token not found"})
         self._audit("token.revoke", resource=token_id, outcome="allow")
         return self._json(200, {"ok": True, "revoked": True})
+
+    # -- Path-preserving streaming & chunked asset management ----------------
+    def _assets_cfg(self):
+        cfg = self.config.get("assets")
+        if isinstance(cfg, dict) and "allowedExtensionsSet" in cfg:
+            return cfg
+        return webdoc_assets.parse_assets_config(cfg)
+
+    def _asset_upload_store(self):
+        store = getattr(type(self), "asset_uploads", None)
+        if store is None:
+            store = webdoc_assets.ChunkedUploadStore()
+            type(self).asset_uploads = store
+        return store
+
+    def _asset_owner_key(self):
+        if self.principal.token is not None:
+            return "tok:" + self.principal.token.id
+        if self.principal.authenticated:
+            return "user:" + webdoc_auth.normalize_username(self.principal.username)
+        return "ip:" + self._client_ip()
+
+    def _check_asset_upload_rate_limit(self):
+        if self.principal.token is not None:
+            lim = getattr(self, "mcp_asset_limiter", None)
+            if lim is not None:
+                wait = lim.hit_or_limit("mcpa:" + self.principal.token.id)
+                if wait:
+                    return 429, {"error": "Asset upload rate limit exceeded; retry in %d seconds." % wait,
+                                 "retryAfter": wait}
+            return None
+        if self.upload_limiter is not None:
+            wait = self.upload_limiter.hit_or_limit("asset:" + (self.principal.username or self._client_ip()))
+            if wait:
+                return 429, {"error": "Too many asset uploads. Try again in %d seconds." % wait,
+                             "retryAfter": wait}
+        return None
+
+    def _resolve_asset_write_target(self, raw_path, *, check_ext=True):
+        """Validate `<source>/<relative/path.ext>` + ACL/token write policy.
+
+        Returns `((src, rel, fspath, ext), None)` or `(None, (status, payload))`.
+        """
+        clean = str(raw_path or "").strip().strip("/")
+        if not clean or "\\" in clean or "/" not in clean:
+            return None, (400, {"error": "asset path must be '<source>/<relative-path>'"})
+        src_name, _, rel = clean.partition("/")
+        rel = rel.strip("/")
+        if not src_name or not rel:
+            return None, (400, {"error": "asset path must be '<source>/<relative-path>'"})
+        parts = rel.split("/")
+        if any(not seg or seg in (".", "..") or seg.startswith(".") for seg in parts):
+            return None, (400, {"error": "invalid asset path (dot segments and traversal are forbidden)"})
+        if self.config.get("readOnly"):
+            return None, (403, {"error": "server is read-only"})
+        src = self._source(src_name)
+        if not src:
+            return None, (404, {"error": "unknown source '%s'" % src_name})
+        if src.get("readOnly"):
+            return None, (403, {"error": "source is read-only"})
+        if blocked_path(src, rel):
+            return None, (404, {"error": "not found"})
+        ext = os.path.splitext(rel)[1].lower()
+        if ext == ".md" or ext in (".sqlite", ".sqlite-wal", ".sqlite-shm"):
+            return None, (400, {"error": "use document endpoints for .md files; database files are forbidden"})
+        assets_cfg = self._assets_cfg()
+        if check_ext and ext not in assets_cfg["allowedExtensionsSet"]:
+            allowed = ", ".join(assets_cfg["allowedExtensions"])
+            return None, (415, {"error": "unsupported asset format '%s' (allowed: %s)" % (ext or "(none)", allowed)})
+        fspath = safe_join(src["path"], rel)
+        if not fspath:
+            return None, (404, {"error": "not found"})
+        if self._acl_blocked():
+            return None, (503, {"error": "index building; retry shortly"})
+        asset_id = src_name + "/" + rel
+        if self.principal.token is not None and not self.principal.token.allows_path(asset_id):
+            return None, (403, {"error": "token path restriction denies write to '%s'" % asset_id})
+        if not self._can_write_source(src_name):
+            return None, (403, {"error": "restricted", "what": "assets"})
+
+        cfg = self.config["auth"]
+        if cfg.enabled and not self.principal.admin:
+            proj_name = self._project_name()
+            dom_store = getattr(self, "domains", None)
+            if dom_store is not None:
+                dom_eff = webdoc_domains.cascade_domain_access(
+                    dom_store.policies_map(), webdoc_domains.ancestor_keys_for_doc(proj_name, asset_id)
+                )
+                if dom_eff is not None and not webdoc_access.can_write(cfg, self.principal, dom_eff):
+                    return None, (403, {"error": "restricted by domain policy", "what": "assets"})
+            if self.index:
+                referrers = self.index.asset_referrers(asset_id)
+                if referrers and not any(self.gate.can_write(d) for d in referrers):
+                    return None, (403, {"error": "cannot modify asset referenced by documents you cannot edit"})
+                folder = asset_id.rsplit("/", 1)[0]
+                probe = folder
+                siblings = []
+                while True:
+                    siblings = self.index.docs_in_folder(probe)
+                    if siblings or "/" not in probe:
+                        break
+                    probe = probe.rsplit("/", 1)[0]
+                if siblings and not all(self.gate.can_read(d) for d in siblings):
+                    can_acl = webdoc_access.can_edit_acl(cfg, self.principal, doc_id=asset_id, project=proj_name)
+                    if not can_acl:
+                        return None, (403, {"error": "cannot write assets inside a restricted folder"})
+        return (src, rel, fspath, ext), None
+
+    def _commit_staged_asset(self, src, rel_path, fspath, ext, staged_path,
+                             expected_sha256="", skip_if_identical=True, overwrite=True):
+        """Validate staged file, enforce integrity/idempotency/quota, and move atomically."""
+        from serve import content_type as _content_type
+        assets_cfg = self._assets_cfg()
+        asset_id = src["name"] + "/" + rel_path
+        url = "/docs/" + urllib.parse.quote(src["name"]) + "/" + "/".join(
+            urllib.parse.quote(seg) for seg in rel_path.split("/")
+        )
+        raw_sha_expected = webdoc_assets.normalize_sha256(expected_sha256)
+        if expected_sha256 and not raw_sha_expected:
+            return 400, {"error": "invalid sha256 (expected 64 lowercase hex characters)"}
+
+        # Verify expected SHA-256 against the uploaded bytes before SVG normalization.
+        if raw_sha_expected:
+            try:
+                raw_sha, _raw_sz = webdoc_assets.sha256_file(staged_path)
+            except OSError:
+                return 500, {"error": "could not read staged upload"}
+            if raw_sha != raw_sha_expected:
+                return 400, {
+                    "error": "SHA-256 mismatch between uploaded bytes and expected sha256",
+                    "expectedSha256": raw_sha_expected,
+                    "actualSha256": raw_sha,
+                }
+
+        code, err, final_size, final_sha = webdoc_assets.validate_and_prepare_file(ext, staged_path, assets_cfg)
+        if err:
+            return code, {"error": err}
+
+        with self.write_lock:
+            existed = os.path.isfile(fspath)
+            existing_size = 0
+            if existed:
+                try:
+                    cur_sha, existing_size = webdoc_assets.sha256_file(fspath)
+                except OSError:
+                    cur_sha, existing_size = "", 0
+                if skip_if_identical and cur_sha == final_sha:
+                    self._audit("asset.upload", resource=asset_id, outcome="allow",
+                                detail={"bytes": existing_size, "sha256": cur_sha, "skipped": True})
+                    return 200, {
+                        "ok": True,
+                        "path": asset_id,
+                        "url": url,
+                        "size": existing_size,
+                        "sha256": cur_sha,
+                        "contentType": _content_type(fspath),
+                        "created": False,
+                        "unchanged": True,
+                        "skipped": True,
+                    }
+                if not overwrite:
+                    return 409, {
+                        "error": "asset already exists and overwrite is false",
+                        "path": asset_id,
+                        "sha256": cur_sha,
+                        "size": existing_size,
+                    }
+            disk_quota = int(self.config.get("maxSourceDiskBytes", 512 * 1024 * 1024))
+            net_delta = max(0, final_size - existing_size)
+            if disk_quota > 0 and net_delta > 0 and _source_disk_usage(src["path"], disk_quota) + net_delta > disk_quota:
+                return 413, {"error": "source storage quota exceeded"}
+            try:
+                os.makedirs(os.path.dirname(fspath), exist_ok=True)
+                os.replace(staged_path, fspath)
+            except OSError:
+                return 500, {"error": "could not save asset"}
+
+        self._audit("asset.upload", resource=asset_id, outcome="allow",
+                    detail={"bytes": final_size, "sha256": final_sha, "created": not existed})
+        return (200 if existed else 201), {
+            "ok": True,
+            "path": asset_id,
+            "url": url,
+            "size": final_size,
+            "sha256": final_sha,
+            "contentType": _content_type(fspath),
+            "created": not existed,
+            "unchanged": False,
+            "skipped": False,
+        }
+
+    def _save_asset_bytes_core(self, raw_path, raw_bytes, expected_sha256="",
+                               skip_if_identical=True, overwrite=True):
+        """Shared validated path-preserving asset save for inline MCP `upload_asset`."""
+        resolved, err = self._resolve_asset_write_target(raw_path, check_ext=True)
+        if err:
+            return err
+        src, rel, fspath, ext = resolved
+        assets_cfg = self._assets_cfg()
+        if len(raw_bytes) > assets_cfg["maxAssetBytes"]:
+            return 413, {"error": "asset exceeds maxAssetBytes (%d bytes)" % assets_cfg["maxAssetBytes"]}
+        stage_dir = os.path.join(src["path"], webdoc_assets.UPLOAD_STAGING_DIR)
+        staged_path = os.path.join(stage_dir, "inline-%s-%d.part" % (uuid.uuid4().hex[:12], threading.get_ident()))
+        try:
+            os.makedirs(stage_dir, exist_ok=True)
+            with open(staged_path, "wb") as fh:
+                fh.write(raw_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            return self._commit_staged_asset(
+                src, rel, fspath, ext, staged_path,
+                expected_sha256=expected_sha256,
+                skip_if_identical=skip_if_identical,
+                overwrite=overwrite,
+            )
+        except OSError:
+            return 500, {"error": "could not stage asset"}
+        finally:
+            try:
+                if os.path.exists(staged_path):
+                    os.unlink(staged_path)
+            except OSError:
+                pass
+
+    def _delete_asset_core(self, raw_path, expected_sha256=""):
+        """Delete a non-Markdown asset inside a source with full ACL & optional SHA-256 check."""
+        resolved, err = self._resolve_asset_write_target(raw_path, check_ext=False)
+        if err:
+            return err
+        src, rel, fspath, _ext = resolved
+        asset_id = src["name"] + "/" + rel
+        exp_sha = webdoc_assets.normalize_sha256(expected_sha256)
+        if expected_sha256 and not exp_sha:
+            return 400, {"error": "invalid expectedSha256 (expected 64 lowercase hex characters)"}
+        with self.write_lock:
+            if not os.path.isfile(fspath):
+                return 404, {"error": "not found"}
+            if exp_sha:
+                cur_sha, _sz = webdoc_assets.sha256_file(fspath)
+                if cur_sha != exp_sha:
+                    return 409, {"error": "SHA-256 mismatch", "currentSha256": cur_sha}
+            try:
+                os.unlink(fspath)
+                root_abs = os.path.abspath(src["path"])
+                d = os.path.dirname(os.path.abspath(fspath))
+                while d != root_abs and d.startswith(root_abs + os.sep):
+                    if os.listdir(d):
+                        break
+                    os.rmdir(d)
+                    d = os.path.dirname(d)
+            except OSError:
+                return 500, {"error": "could not delete asset"}
+        self._audit("asset.delete", resource=asset_id, outcome="allow")
+        return 200, {"ok": True, "path": asset_id, "deleted": True}
+
+    def _asset_put_stream(self, rest):
+        """PUT /api/assets/<source>/<rel> -> direct streaming binary upload (up to maxAssetBytes)."""
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        clean = rest.strip("/")
+        src_hint = clean.split("/", 1)[0] if "/" in clean else None
+        if not self._authenticate_asset_caller(
+            ("assets:write", "docs:write"),
+            target_project=(qs.get("project") or [None])[0],
+            source_hint=src_hint,
+            mutating=True,
+        ):
+            return
+        rl = self._check_asset_upload_rate_limit()
+        if rl:
+            self._drain_early_body()
+            extra = [("Retry-After", str(rl[1]["retryAfter"]))] if "retryAfter" in rl[1] else ()
+            return self._json(rl[0], rl[1], extra=extra)
+        resolved, err = self._resolve_asset_write_target(clean, check_ext=True)
+        if err:
+            self._drain_early_body()
+            return self._json(err[0], err[1])
+        src, rel, fspath, ext = resolved
+        assets_cfg = self._assets_cfg()
+
+        exp_sha = (self.headers.get("X-WebDoc-Expected-SHA256") or self.headers.get("X-WebDoc-SHA256")
+                   or (qs.get("sha256") or [""])[0]).strip()
+        skip_raw = (self.headers.get("X-WebDoc-Skip-If-Identical") or (qs.get("skipIfIdentical") or ["true"])[0]).strip().lower()
+        skip_if_identical = skip_raw not in ("0", "false", "no")
+        ow_raw = (self.headers.get("X-WebDoc-Overwrite") or (qs.get("overwrite") or ["true"])[0]).strip().lower()
+        overwrite = ow_raw not in ("0", "false", "no")
+
+        stage_dir = os.path.join(src["path"], webdoc_assets.UPLOAD_STAGING_DIR)
+        staged_path = os.path.join(stage_dir, "stream-%s-%d.part" % (uuid.uuid4().hex[:12], threading.get_ident()))
+        try:
+            os.makedirs(stage_dir, exist_ok=True)
+            with open(staged_path, "wb") as fh:
+                written, reason_or_sha = self._stream_body_to_file(fh, assets_cfg["maxAssetBytes"])
+                if written is None:
+                    code = 413 if reason_or_sha == "too_large" else 400
+                    msg = ("asset exceeds maxAssetBytes (%d bytes)" % assets_cfg["maxAssetBytes"]
+                           if code == 413 else "invalid request body or Content-Length")
+                    return self._json(code, {"error": msg})
+                fh.flush()
+                os.fsync(fh.fileno())
+            code, payload = self._commit_staged_asset(
+                src, rel, fspath, ext, staged_path,
+                expected_sha256=exp_sha,
+                skip_if_identical=skip_if_identical,
+                overwrite=overwrite,
+            )
+            return self._json(code, payload)
+        except OSError:
+            return self._json(500, {"error": "could not stage asset upload"})
+        finally:
+            try:
+                if os.path.exists(staged_path):
+                    os.unlink(staged_path)
+            except OSError:
+                pass
+
+    def _asset_upload_init(self):
+        """POST /api/assets/uploads -> initiate a resumable chunked upload session."""
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        body = self._read_json(MAX_AUTH_BODY)
+        if body is None or not isinstance(body, dict):
+            return self._json(400, {"error": "invalid JSON request"})
+        raw_path = str(body.get("path") or "").strip().strip("/")
+        raw_source = str(body.get("source") or "").strip()
+        if raw_source and raw_path and not raw_path.startswith(raw_source + "/"):
+            raw_path = raw_source + "/" + raw_path
+        src_hint = raw_path.split("/", 1)[0] if "/" in raw_path else (raw_source or None)
+        target_proj = body.get("project") or (qs.get("project") or [None])[0]
+        if not self._authenticate_asset_caller(
+            ("assets:write", "docs:write"),
+            target_project=target_proj,
+            source_hint=src_hint,
+            mutating=True,
+        ):
+            return
+        rl = self._check_asset_upload_rate_limit()
+        if rl:
+            extra = [("Retry-After", str(rl[1]["retryAfter"]))] if "retryAfter" in rl[1] else ()
+            return self._json(rl[0], rl[1], extra=extra)
+        resolved, err = self._resolve_asset_write_target(raw_path, check_ext=True)
+        if err:
+            return self._json(err[0], err[1])
+        src, rel, fspath, ext = resolved
+        assets_cfg = self._assets_cfg()
+
+        try:
+            total_size = int(body.get("size") or 0)
+        except (TypeError, ValueError):
+            total_size = 0
+        if total_size <= 0:
+            return self._json(400, {"error": "positive integer 'size' is required"})
+        if total_size > assets_cfg["maxAssetBytes"]:
+            return self._json(413, {"error": "asset exceeds maxAssetBytes (%d bytes)" % assets_cfg["maxAssetBytes"]})
+        if ext == ".svg" and total_size > assets_cfg["maxSvgBytes"]:
+            return self._json(413, {"error": "SVG exceeds maxSvgBytes (%d bytes)" % assets_cfg["maxSvgBytes"]})
+
+        raw_sha = str(body.get("sha256") or "").strip()
+        norm_sha = webdoc_assets.normalize_sha256(raw_sha)
+        if raw_sha and not norm_sha:
+            return self._json(400, {"error": "invalid sha256 (expected 64 lowercase hex characters)"})
+        skip_if_identical = bool(body.get("skipIfIdentical", True))
+        overwrite = bool(body.get("overwrite", True))
+
+        # Fast-path idempotency: skip chunk transfer completely if identical file is already on disk.
+        asset_id = src["name"] + "/" + rel
+        url = "/docs/" + urllib.parse.quote(src["name"]) + "/" + "/".join(
+            urllib.parse.quote(seg) for seg in rel.split("/")
+        )
+        if norm_sha and os.path.isfile(fspath):
+            try:
+                cur_sha, cur_size = webdoc_assets.sha256_file(fspath)
+            except OSError:
+                cur_sha, cur_size = "", 0
+            if skip_if_identical and cur_sha == norm_sha:
+                from serve import content_type as _content_type
+                self._audit("asset.upload", resource=asset_id, outcome="allow",
+                            detail={"bytes": cur_size, "sha256": cur_sha, "skipped": True})
+                return self._json(200, {
+                    "ok": True,
+                    "path": asset_id,
+                    "url": url,
+                    "size": cur_size,
+                    "sha256": cur_sha,
+                    "contentType": _content_type(fspath),
+                    "created": False,
+                    "unchanged": True,
+                    "skipped": True,
+                })
+        if not overwrite and os.path.isfile(fspath):
+            return self._json(409, {"error": "asset already exists and overwrite is false", "path": asset_id})
+
+        store = self._asset_upload_store()
+        rec, serr = store.create_session(
+            self._asset_owner_key(), self._project_name(), src["name"], src["path"], rel, fspath, ext,
+            total_size, expected_sha256=norm_sha, skip_if_identical=skip_if_identical, overwrite=overwrite,
+        )
+        if serr:
+            return self._json(serr[0], {"error": serr[1]})
+        uid = rec["uploadId"]
+        return self._json(201, {
+            "ok": True,
+            "uploadId": uid,
+            "path": asset_id,
+            "totalSize": total_size,
+            "offset": 0,
+            "maxChunkBytes": assets_cfg["maxChunkBytes"],
+            "chunkUrl": "/api/assets/uploads/" + uid,
+            "completeUrl": "/api/assets/uploads/" + uid + "/complete",
+        })
+
+    def _asset_upload_chunk(self, uid):
+        """PUT /api/assets/uploads/<uploadId>?offset=<N> -> stream one sequential binary chunk."""
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if not self._authenticate_asset_caller(
+            ("assets:write", "docs:write"),
+            target_project=(qs.get("project") or [None])[0],
+            mutating=True,
+        ):
+            return
+        store = self._asset_upload_store()
+        rec = store.get(uid, self._asset_owner_key())
+        if not rec:
+            self._drain_early_body()
+            return self._json(404, {"error": "upload session not found or expired"})
+        assets_cfg = self._assets_cfg()
+        try:
+            offset = int((qs.get("offset") or [self.headers.get("X-Upload-Offset") or "0"])[0])
+        except (TypeError, ValueError):
+            self._drain_early_body()
+            return self._json(400, {"error": "invalid offset"})
+        with rec["ioLock"]:
+            if offset != rec["received"]:
+                self._drain_early_body()
+                return self._json(409, {
+                    "error": "offset mismatch (expected %d, got %d)" % (rec["received"], offset),
+                    "expectedOffset": rec["received"],
+                })
+            remaining = rec["totalSize"] - rec["received"]
+            chunk_limit = min(assets_cfg["maxChunkBytes"], remaining)
+            try:
+                with open(rec["partPath"], "r+b") as fh:
+                    fh.seek(offset)
+                    written, reason_or_sha = self._stream_body_to_file(fh, chunk_limit)
+                    if written is None:
+                        fh.truncate(offset)
+                        code = 413 if reason_or_sha == "too_large" else 400
+                        msg = ("chunk exceeds maxChunkBytes or remaining file size"
+                               if code == 413 else "invalid chunk body or Content-Length")
+                        return self._json(code, {"error": msg})
+                    if written == 0:
+                        return self._json(400, {"error": "empty chunk"})
+                    fh.flush()
+                rec["received"] += written
+                rec["updatedAt"] = time.time()
+            except OSError:
+                return self._json(500, {"error": "could not write upload chunk"})
+            return self._json(200, {
+                "ok": True,
+                "uploadId": uid,
+                "offset": offset,
+                "received": rec["received"],
+                "remaining": rec["totalSize"] - rec["received"],
+                "totalSize": rec["totalSize"],
+                "chunkSha256": reason_or_sha,
+            })
+
+    def _asset_upload_complete(self, uid):
+        """POST /api/assets/uploads/<uploadId>/complete -> validate & atomically commit."""
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        body = self._read_json(MAX_AUTH_BODY) if int(self.headers.get("Content-Length") or "0") > 0 else {}
+        if body is None:
+            return self._json(400, {"error": "invalid JSON body"})
+        store = self._asset_upload_store()
+        # Authenticate first using optional project query param, then re-bind to session's source.
+        if not self._authenticate_asset_caller(
+            ("assets:write", "docs:write"),
+            target_project=(qs.get("project") or [None])[0],
+            mutating=True,
+        ):
+            return
+        rec = store.pop(uid, self._asset_owner_key())
+        if not rec:
+            return self._json(404, {"error": "upload session not found or expired"})
+        part_path = rec["partPath"]
+        try:
+            with rec["ioLock"]:
+                if rec["received"] != rec["totalSize"]:
+                    return self._json(400, {
+                        "error": "incomplete upload (%d of %d bytes received)" % (rec["received"], rec["totalSize"]),
+                        "received": rec["received"],
+                        "totalSize": rec["totalSize"],
+                    })
+                # Re-bind project context & re-verify live write policy right before commit.
+                if self.principal.token is not None:
+                    import webdoc_mcp
+                    ok_p, p_err = webdoc_mcp._select_mcp_project(self, self.principal.token, rec["project"], rec["source"])
+                    if not ok_p:
+                        return self._json(403, {"error": p_err})
+                elif rec["project"] and rec["project"] != self._project_name():
+                    root_cfg = type(self).config
+                    proj = next((p for p in (root_cfg.get("projects") or ()) if p["name"] == rec["project"]), None)
+                    if not proj:
+                        return self._json(404, {"error": "project unavailable"})
+                    self.project = proj
+                    self.config = dict(root_cfg, sources=proj["sources"], defaultDoc=proj.get("defaultDoc"))
+                    if self.indexes is not None:
+                        self.index = self.indexes.get(proj["name"])
+                    cfg_auth = self.config["auth"]
+                    ready = bool(self.index) and self.index.state == "ready"
+                    acl = self.index.access_map() if (cfg_auth.enabled and ready) else {}
+                    self.gate = webdoc_access.Gate(
+                        cfg_auth, self.principal, acl, ready=ready or not cfg_auth.enabled, project=proj["name"]
+                    )
+                resolved, err = self._resolve_asset_write_target(rec["source"] + "/" + rec["relPath"], check_ext=True)
+                if err:
+                    return self._json(err[0], err[1])
+                src, rel, fspath, ext = resolved
+                exp_sha = str(body.get("sha256") or rec["expectedSha256"] or "").strip()
+                code, payload = self._commit_staged_asset(
+                    src, rel, fspath, ext, part_path,
+                    expected_sha256=exp_sha,
+                    skip_if_identical=rec["skipIfIdentical"],
+                    overwrite=rec["overwrite"],
+                )
+                return self._json(code, payload)
+        finally:
+            webdoc_assets.ChunkedUploadStore._remove_part(part_path)
+
+    def _asset_upload_abort(self, uid):
+        """DELETE /api/assets/uploads/<uploadId> -> cancel and remove staging file."""
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if not self._authenticate_asset_caller(
+            ("assets:write", "docs:write"),
+            target_project=(qs.get("project") or [None])[0],
+            mutating=True,
+        ):
+            return
+        aborted = self._asset_upload_store().abort(uid, self._asset_owner_key())
+        if not aborted:
+            return self._json(404, {"error": "upload session not found"})
+        return self._json(200, {"ok": True, "aborted": True, "uploadId": uid})
+
+    def _asset_delete(self, rest):
+        """DELETE /api/assets/<source>/<rel> -> delete a non-Markdown asset."""
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        clean = rest.strip("/")
+        src_hint = clean.split("/", 1)[0] if "/" in clean else None
+        if not self._authenticate_asset_caller(
+            ("assets:delete", "docs:delete"),
+            target_project=(qs.get("project") or [None])[0],
+            source_hint=src_hint,
+            mutating=True,
+        ):
+            return
+        exp_sha = (self.headers.get("X-WebDoc-Expected-SHA256") or (qs.get("expectedSha256") or [""])[0]).strip()
+        code, payload = self._delete_asset_core(clean, expected_sha256=exp_sha)
+        return self._json(code, payload)

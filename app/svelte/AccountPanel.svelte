@@ -53,7 +53,7 @@
 
   // Scoped MCP / API Tokens state
   let tokens: ApiTokenRecord[] | null = $state(null);
-  let allScopes: string[] = $state(['docs:read', 'docs:write', 'images:write', 'docs:delete']);
+  let allScopes: string[] = $state(['docs:read', 'docs:write', 'images:write', 'assets:write', 'assets:delete', 'docs:delete']);
   let availableProjects: TokenProjectOption[] = $state([]);
   let maxDays = $state(90);
   let newTokenName = $state('');

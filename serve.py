@@ -29,6 +29,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 import webdoc_access
+import webdoc_assets
 import webdoc_audit
 import webdoc_auth
 import webdoc_domains
@@ -382,10 +383,12 @@ def load_config(path):
     raw_mcp = cfg.get("mcp") if isinstance(cfg.get("mcp"), dict) else {}
     mcp_cfg = {
         "enabled": bool(raw_mcp.get("enabled", False)),
-        "maxCallsPerMinute": max(10, min(6000, _as_int(raw_mcp.get("maxCallsPerMinute"), 120))),
-        "maxWritesPerHour": max(1, min(5000, _as_int(raw_mcp.get("maxWritesPerHour"), 120))),
-        "maxDeletesPerHour": max(1, min(500, _as_int(raw_mcp.get("maxDeletesPerHour"), 20))),
+        "maxCallsPerMinute": max(10, min(12000, _as_int(raw_mcp.get("maxCallsPerMinute"), 120))),
+        "maxWritesPerHour": max(1, min(50000, _as_int(raw_mcp.get("maxWritesPerHour"), 120))),
+        "maxAssetUploadsPerHour": max(1, min(100000, _as_int(raw_mcp.get("maxAssetUploadsPerHour"), 1000))),
+        "maxDeletesPerHour": max(1, min(5000, _as_int(raw_mcp.get("maxDeletesPerHour"), 20))),
     }
+    assets_cfg = webdoc_assets.parse_assets_config(cfg.get("assets"))
     return {
         "readOnly": bool(cfg.get("readOnly", False)),
         "allowedHosts": cfg.get("allowedHosts"),
@@ -397,6 +400,7 @@ def load_config(path):
         "maxWorkers": max(4, min(256, _as_int(cfg.get("maxWorkers"), 32))),
         "maxConnectionsPerIp": max(4, min(512, _as_int(cfg.get("maxConnectionsPerIp"), 64))),
         "mcp": mcp_cfg,
+        "assets": assets_cfg,
         "projects": projects,
         "staticProjects": [dict(p, sources=[dict(s) for s in p["sources"]]) for p in projects],
         "projectsDir": projects_dir,
@@ -656,7 +660,9 @@ class DocHandler(BaseHTTPRequestHandler):
     run_limiter = None
     mcp_call_limiter = None
     mcp_write_limiter = None
+    mcp_asset_limiter = None
     mcp_delete_limiter = None
+    asset_uploads = None
     otps = None               # webdoc_auth.OtpStore
     challenges = None         # webdoc_auth.ChallengeStore
     mailer = None             # webdoc_mail.Mailer
@@ -738,6 +744,8 @@ class DocHandler(BaseHTTPRequestHandler):
         requested = qs.get("project", [None])[0]
         path = urllib.parse.unquote(url.path)
         match = re.match(r"/(?:docs|api/(?:tests|auto|xml|results|trash|history))/([^/]+)", path)
+        if not match:
+            match = re.match(r"/api/assets/(?!uploads(?:/|$))([^/]+)", path)
         source = match.group(1) if match else qs.get("source", [None])[0]
         if not source:
             # Support ?doc=<source>/<path> (POST /api/images) and ?src=<source>/<path> (/api/data/*).
@@ -959,6 +967,184 @@ class DocHandler(BaseHTTPRequestHandler):
                 left -= len(chunk)
         except OSError:
             pass
+
+    def _stream_body_to_file(self, fh, limit):
+        """Stream exact Content-Length request body to `fh` in 64 KiB chunks.
+
+        Returns `(bytes_written, sha256_hex)` or `(None, reason)` where reason is
+        'too_large' (413) or 'invalid' (400). Never allocates the full payload in RAM.
+        """
+        self._body_consumed = True
+        if self.headers.get("Transfer-Encoding"):
+            return None, "invalid"
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) > 1:
+            return None, "invalid"
+        try:
+            length = int(lengths[0]) if lengths else 0
+        except (TypeError, ValueError):
+            return None, "invalid"
+        if length < 0:
+            return None, "invalid"
+        if length > limit:
+            self._drain(min(length, 32 * 1024 * 1024))
+            return None, "too_large"
+        h = hashlib.sha256()
+        remaining = length
+        written = 0
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                return None, "invalid"
+            fh.write(chunk)
+            h.update(chunk)
+            written += len(chunk)
+            remaining -= len(chunk)
+        return written, h.hexdigest()
+
+    def _authenticate_asset_caller(self, required_scopes, target_project=None, source_hint=None, mutating=False):
+        """Authenticate an `/api/assets/*` caller via Bearer API token OR browser session.
+
+        Returns True when authorised (updating self.principal/project/gate for Bearer tokens),
+        or False after sending the exact HTTP error response.
+        """
+        if mutating and not self._same_origin():
+            self._drain_early_body()
+            self._json(403, {"error": "cross-origin request refused"})
+            return False
+        auth_hdr = (self.headers.get("Authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            if not self._same_origin():
+                self._drain_early_body()
+                self._json(403, {"error": "cross-origin request refused"})
+                return False
+            mcp_cfg = self.config.get("mcp") or {}
+            if not mcp_cfg.get("enabled"):
+                self._drain_early_body()
+                self._json(404, {"error": "MCP / API token endpoint is disabled"})
+                return False
+            cfg = self.config["auth"]
+            if not cfg.enabled or self.tokens is None or self.users is None:
+                self._drain_early_body()
+                self._json(503, {"error": "API token authentication requires auth to be enabled"})
+                return False
+            raw_token = auth_hdr[7:].strip()
+            token_ctx = self.tokens.verify(raw_token)
+            if token_ctx is None:
+                self._drain_early_body()
+                self._audit("asset.auth", auth_method="mcp_token", outcome="deny", detail={"reason": "invalid_token"})
+                self._json(401, {"error": "Invalid, expired, or revoked API token"},
+                           [("WWW-Authenticate", 'Bearer realm="WebDocs API"')])
+                return False
+            user_rec = self.users.get(token_ctx.owner)
+            if not user_rec or user_rec.get("disabled"):
+                self._drain_early_body()
+                self._audit("asset.auth", actor=token_ctx.owner, auth_method="mcp_token",
+                            token_id=token_ctx.id, outcome="deny", detail={"reason": "user_disabled"})
+                self._json(401, {"error": "Token owner account is unavailable"})
+                return False
+            if required_scopes and not any(token_ctx.has_scope(sc) for sc in required_scopes):
+                self._drain_early_body()
+                self._json(403, {"error": "token lacks required scope (%s)" % " or ".join(required_scopes)})
+                return False
+            dom_store = getattr(self, "domains", None)
+            dom_scopes = dom_store.admin_scopes_for(user_rec["username"]) if dom_store else ()
+            self.principal = webdoc_auth.make_principal(
+                cfg, user_rec, auth_method="mcp_token", token=token_ctx, domain_scopes=dom_scopes
+            )
+            self.session = None
+            import webdoc_mcp
+            ok_p, proj_err = webdoc_mcp._select_mcp_project(self, token_ctx, target_project, source_hint)
+            if not ok_p:
+                self._drain_early_body()
+                self._json(403, {"error": proj_err})
+                return False
+            return True
+
+        # Browser session fallback.
+        if mutating:
+            if not self._guard_mutation():
+                return False
+        else:
+            if not self._readable_site():
+                self._deny(what="asset")
+                return False
+        if target_project or source_hint:
+            root_cfg = type(self).config
+            projects = root_cfg.get("projects") or ()
+            if projects:
+                owner = next((p for p in projects if any(s["name"] == source_hint for s in p["sources"])), None) if source_hint else None
+                if target_project:
+                    proj = next((p for p in projects if p["name"] == target_project), None)
+                    if not proj or (owner and owner is not proj):
+                        self._drain_early_body()
+                        self._json(404, {"error": "unknown project or source outside project"})
+                        return False
+                elif owner is not None:
+                    proj = owner
+                else:
+                    proj = self.project
+                if proj and proj is not self.project:
+                    self.project = proj
+                    self.config = dict(root_cfg, sources=proj["sources"], defaultDoc=proj.get("defaultDoc"))
+                    if self.indexes is not None:
+                        self.index = self.indexes.get(proj["name"])
+                    cfg_auth = self.config["auth"]
+                    ready = bool(self.index) and self.index.state == "ready"
+                    acl = self.index.access_map() if (cfg_auth.enabled and ready) else {}
+                    self.gate = webdoc_access.Gate(
+                        cfg_auth, self.principal, acl, ready=ready or not cfg_auth.enabled, project=proj["name"]
+                    )
+        return True
+
+    def _assets_get(self, rest):
+        """GET/HEAD /api/assets/<source>/<rel> -> asset metadata & SHA-256."""
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        clean = rest.strip("/")
+        src_name, _, rel = clean.partition("/")
+        if not src_name or not rel or src_name == "uploads":
+            return self._json(400, {"error": "asset path must be '<source>/<relative-path>'"})
+        if not self._authenticate_asset_caller(
+            ("docs:read",), target_project=(qs.get("project") or [None])[0], source_hint=src_name, mutating=False
+        ):
+            return
+        if self._acl_blocked():
+            return self._not_ready()
+        if self.principal.token is not None and not self.principal.token.allows_path(src_name + "/" + rel):
+            return self._json(403, {"error": "token path restriction denies access"})
+        src = self._source(src_name)
+        if not src or blocked_path(src, rel):
+            return self._not_found()
+        fspath = safe_join(src["path"], rel)
+        if not fspath or not os.path.isfile(fspath):
+            if self.command == "HEAD":
+                return self._send(404, b"", "application/json; charset=utf-8")
+            return self._json(200, {"exists": False, "path": src_name + "/" + rel})
+        ext = os.path.splitext(fspath)[1].lower()
+        if ext == ".md" or ext not in ALLOWED_DOC_EXTS:
+            return self._not_found()
+        if not self._asset_readable(src_name, rel):
+            return self._not_found()
+        try:
+            digest, size = webdoc_assets.sha256_file(fspath)
+            mtime = int(os.path.getmtime(fspath))
+        except OSError:
+            return self._not_found()
+        url = "/docs/" + urllib.parse.quote(src_name) + "/" + "/".join(
+            urllib.parse.quote(seg) for seg in rel.split("/")
+        )
+        extra = [("ETag", '"%s"' % digest), ("X-WebDoc-SHA256", digest)]
+        if self.command == "HEAD":
+            return self._send(200, b"", "application/json; charset=utf-8", extra=extra)
+        return self._json(200, {
+            "exists": True,
+            "path": src_name + "/" + rel,
+            "size": size,
+            "sha256": digest,
+            "mtime": mtime,
+            "contentType": content_type(fspath),
+            "url": url,
+        }, extra=extra)
 
     def _read_json(self, limit=MAX_JSON_BODY):
         raw = self._read_body(limit)
@@ -1762,6 +1948,37 @@ class DocHandler(BaseHTTPRequestHandler):
         known = set(cfg.known_groups())
         return [g for g in webdoc_auth.normalize_groups(raw) if g in known]
 
+    @staticmethod
+    def _parse_single_byte_range(header_val, size):
+        """Parse RFC 9110 single byte Range header -> (start, end) | 'unsatisfiable' | 'fallback'."""
+        raw = str(header_val or "").strip()
+        if not raw.lower().startswith("bytes="):
+            return "fallback"
+        spec = raw[6:].strip()
+        if not spec or "," in spec:
+            return "fallback"
+        start_s, sep, end_s = spec.partition("-")
+        if not sep:
+            return "fallback"
+        start_s, end_s = start_s.strip(), end_s.strip()
+        try:
+            if not start_s:
+                if not end_s:
+                    return "fallback"
+                suffix = int(end_s)
+                if suffix <= 0 or size <= 0:
+                    return "unsatisfiable"
+                start = max(0, size - suffix)
+                end = size - 1
+            else:
+                start = int(start_s)
+                end = (size - 1) if not end_s else min(int(end_s), size - 1)
+                if start < 0 or start >= size or end < start:
+                    return "unsatisfiable"
+        except ValueError:
+            return "fallback"
+        return (start, end)
+
     def _file(self, fspath, sandbox=False):
         ctype = content_type(fspath)
         override_csp = SANDBOXED_ASSET_CSP if sandbox else None
@@ -1769,23 +1986,79 @@ class DocHandler(BaseHTTPRequestHandler):
             size = os.path.getsize(fspath)
         except OSError:
             return self._json(404, {"error": "not found"})
-        # Stream large non-gzippable binaries (3D models, audio, images, PDFs) in 64 KiB
-        # chunks instead of allocating the entire file in RAM per concurrent request (F-10).
-        if not gzippable(ctype) and size > STREAM_THRESHOLD_BYTES:
+        # Binary (non-gzippable) assets advertise Accept-Ranges: bytes and serve
+        # RFC 9110 single-range 206 Partial Content for audio/3D seeking and streaming.
+        if not gzippable(ctype):
+            range_hdr = self.headers.get("Range")
+            if range_hdr:
+                parsed = self._parse_single_byte_range(range_hdr, size)
+                if parsed == "unsatisfiable":
+                    self._emit_headers(
+                        416, "text/plain; charset=utf-8", 0,
+                        extra=[("Content-Range", f"bytes */{size}"), ("Accept-Ranges", "bytes")],
+                        override_csp=override_csp,
+                    )
+                    return True
+                if isinstance(parsed, tuple):
+                    start, end = parsed
+                    length = end - start + 1
+                    try:
+                        fh = open(fspath, "rb")
+                    except OSError:
+                        return self._json(404, {"error": "not found"})
+                    try:
+                        fh.seek(start)
+                        self._emit_headers(
+                            206, ctype, length,
+                            extra=[
+                                ("Content-Range", f"bytes {start}-{end}/{size}"),
+                                ("Accept-Ranges", "bytes"),
+                            ],
+                            override_csp=override_csp,
+                        )
+                        if self.command != "HEAD":
+                            remaining = length
+                            while remaining > 0:
+                                chunk = fh.read(min(65536, remaining))
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                remaining -= len(chunk)
+                    finally:
+                        fh.close()
+                    return True
+            if size > STREAM_THRESHOLD_BYTES:
+                try:
+                    fh = open(fspath, "rb")
+                except OSError:
+                    return self._json(404, {"error": "not found"})
+                try:
+                    self._emit_headers(
+                        200, ctype, size,
+                        extra=[("Accept-Ranges", "bytes")],
+                        override_csp=override_csp,
+                    )
+                    if self.command != "HEAD":
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                finally:
+                    fh.close()
+                return True
             try:
-                fh = open(fspath, "rb")
+                with open(fspath, "rb") as fh:
+                    data = fh.read()
             except OSError:
                 return self._json(404, {"error": "not found"})
-            try:
-                self._emit_headers(200, ctype, size, override_csp=override_csp)
-                if self.command != "HEAD":
-                    while True:
-                        chunk = fh.read(65536)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-            finally:
-                fh.close()
+            self._emit_headers(
+                200, ctype, len(data),
+                extra=[("Accept-Ranges", "bytes")],
+                override_csp=override_csp,
+            )
+            if self.command != "HEAD":
+                self.wfile.write(data)
             return True
         try:
             with open(fspath, "rb") as fh:
@@ -1795,11 +2068,6 @@ class DocHandler(BaseHTTPRequestHandler):
         if ctype.startswith("text/html"):
             data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         if sandbox:
-            if not gzippable(ctype):
-                self._emit_headers(200, ctype, len(data), override_csp=override_csp)
-                if self.command != "HEAD":
-                    self.wfile.write(data)
-                return True
             extra = [("Vary", "Accept-Encoding")]
             if len(data) >= GZIP_MIN_BYTES and "gzip" in (self.headers.get("Accept-Encoding") or ""):
                 data = gzip.compress(data, 5)
@@ -2434,6 +2702,15 @@ class DocHandler(BaseHTTPRequestHandler):
             return self._runs_post()
         if path == "/api/images":
             return self._images_post()
+        if path == "/api/assets/uploads":
+            if hasattr(self, "_asset_upload_init"):
+                return self._asset_upload_init()
+            return self._json(403, {"error": "server is read-only"})
+        if path.startswith("/api/assets/uploads/") and path.endswith("/complete"):
+            if hasattr(self, "_asset_upload_complete"):
+                uid = path[len("/api/assets/uploads/"):-len("/complete")].strip("/")
+                return self._asset_upload_complete(uid)
+            return self._json(403, {"error": "server is read-only"})
         if path.startswith("/api/admin/docs/"):
             if not self._guard_mutation():
                 return
@@ -2560,6 +2837,8 @@ class DocHandler(BaseHTTPRequestHandler):
             return self._index_route(path[len("/api/index/"):])
         if path.startswith("/api/data/"):
             return self._data_get(path[len("/api/data/"):])
+        if path.startswith("/api/assets/"):
+            return self._assets_get(path[len("/api/assets/"):])
         if path.startswith("/api/history/"):
             return self._history_get(path[len("/api/history/"):])
         if path.startswith("/api/trash/"):
@@ -3064,6 +3343,7 @@ def setup_auth(cfg, host):
     DocHandler.api_limiter = webdoc_auth.RateLimiter(300, 60, 15)
     DocHandler.upload_limiter = webdoc_auth.RateLimiter(60, 300, 60)
     DocHandler.run_limiter = webdoc_auth.RateLimiter(15, 3600, 300)
+    DocHandler.asset_uploads = webdoc_assets.ChunkedUploadStore()
     if not auth.enabled:
         DocHandler.projects = None
         DocHandler.audit = webdoc_audit.NullAuditLogger()
@@ -3096,6 +3376,7 @@ def setup_auth(cfg, host):
     DocHandler.otp_ip_limiter = webdoc_auth.RateLimiter(20, 900, 300)
     DocHandler.mcp_call_limiter = webdoc_auth.RateLimiter(mcp_cfg.get("maxCallsPerMinute", 120), 60, 30)
     DocHandler.mcp_write_limiter = webdoc_auth.RateLimiter(mcp_cfg.get("maxWritesPerHour", 120), 3600, 300)
+    DocHandler.mcp_asset_limiter = webdoc_auth.RateLimiter(mcp_cfg.get("maxAssetUploadsPerHour", 1000), 3600, 60)
     DocHandler.mcp_delete_limiter = webdoc_auth.RateLimiter(mcp_cfg.get("maxDeletesPerHour", 20), 3600, 600)
     threading.Thread(target=session_sweeper, args=(DocHandler.sessions,), daemon=True).start()
     n = DocHandler.users.count()

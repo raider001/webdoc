@@ -6,14 +6,32 @@
 docs.example.com {
     encode zstd gzip
 
-    # Cap upload/request size slightly above WebDocs' maxImageBodyBytes (10 MiB)
+    # Default upload cap (raise or use chunked /api/assets/uploads with <=16MB chunks
+    # when uploading large 3D .glb or audio assets behind edge limits).
     request_body {
-        max_size 12MB
+        max_size 20MB
     }
 
     # Block dotfiles and internal metadata paths at the edge as defense in depth
     @blocked path_regexp blocked (^|/)(\.|\.webdoc-)
     respond @blocked 404
+
+    # Streaming / chunked binary asset uploads (up to 200MB direct, or chunked <=16MB)
+    handle /api/assets/* {
+        request_body {
+            max_size 210MB
+        }
+        reverse_proxy 127.0.0.1:8000 {
+            flush_interval -1
+            header_up Host {http.request.host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto https
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 120s
+            }
+        }
+    }
 
     # Integrated Streamable HTTP MCP endpoint: disable response buffering and
     # enforce strict timeout/origin forwarding.

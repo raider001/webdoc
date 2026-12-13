@@ -13,6 +13,7 @@ app/thirdpartyrenderer/*.min.js
 # The Software Designer library (npm run build:embed in that repository)
 app/thirdpartyrenderer/softwaredesigner.js
 .webdoc-index/
+.webdoc-uploads/
 __pycache__/
 .claude/
 

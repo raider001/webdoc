@@ -27,6 +27,8 @@ ALL_SCOPES = (
     "docs:read",
     "docs:write",
     "images:write",
+    "assets:write",
+    "assets:delete",
     "docs:delete",
     "docs:restore",
     "acl:write",

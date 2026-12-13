@@ -25,7 +25,8 @@
   "plugins": [
     "mermaid",
     "widget-panel",
-    "model-viewer"
+    "model-viewer",
+    "music-player"
   ],
   "maxDocBodyBytes": 2097152,
   "maxImageBodyBytes": 10485760,
@@ -33,10 +34,18 @@
   "maxRevisionsPerDoc": 30,
   "maxWorkers": 32,
   "maxConnectionsPerIp": 64,
+  "assets": {
+    "allowedExtensions": [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".glb", ".mp3", ".ogg", ".wav", ".flac", ".m4a", ".pdf", ".csv", ".json", ".txt"],
+    "maxAssetBytes": 209715200,
+    "maxInlineAssetBytes": 16777216,
+    "maxChunkBytes": 16777216,
+    "maxSvgBytes": 4194304
+  },
   "mcp": {
     "enabled": true,
     "maxCallsPerMinute": 120,
     "maxWritesPerHour": 120,
+    "maxAssetUploadsPerHour": 1000,
     "maxDeletesPerHour": 20
   },
   "auth": {

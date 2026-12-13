@@ -28,7 +28,7 @@ from fnmatch import fnmatchcase
 
 import webdoc_access
 
-SCHEMA_VERSION = 14  # rebuild once: add doc_section_asset for restricted-section asset guarding
+SCHEMA_VERSION = 15  # rebuild once: extract model-viewer and music-player asset references for doc_asset ACLs
 
 # ---- extraction regexes (ported from the client) ---------------------------
 META_RE = re.compile(r'^﻿?\s*<!--\s*meta\b(?!\s+(?:start|end)\b)(.*?)-->\s*', re.I | re.S)
@@ -229,13 +229,48 @@ def extract_links(body):
         if not target or target[0] == '#':
             continue
         out.append((target, bool(HAS_SCHEME.match(target))))
-    # A table source is an asset reference even without an inline Markdown link.
+    # Widget asset references count for doc_asset ACLs even without inline Markdown links.
+    def _add_widget_asset(raw_val):
+        if not isinstance(raw_val, str):
+            return
+        ref = raw_val.strip()
+        if not ref or ref.startswith('//') or HAS_SCHEME.match(ref):
+            return
+        if ref.startswith('/docs/') or not ref.startswith('/'):
+            out.append((ref, False))
+
     for block in meta_blocks(body):
+        if block['error']:
+            continue
         options = block['options']
-        source = options.get('source')
-        if not block['error'] and options.get('widget') == 'live-table' and isinstance(source, dict) \
-                and source.get('kind') in ('csv', 'json') and isinstance(source.get('src'), str):
-            out.append(('/docs/' + source['src'], False))
+        wname = options.get('widget')
+        if wname == 'live-table':
+            source = options.get('source')
+            if isinstance(source, dict) and source.get('kind') in ('csv', 'json') and isinstance(source.get('src'), str):
+                out.append(('/docs/' + source['src'], False))
+        elif wname == 'model-viewer':
+            _add_widget_asset(options.get('src'))
+            raw_lods = options.get('lods')
+            if isinstance(raw_lods, dict):
+                for val in raw_lods.values():
+                    _add_widget_asset(val)
+            elif isinstance(raw_lods, list):
+                for item in raw_lods:
+                    if isinstance(item, str):
+                        _add_widget_asset(item)
+                    elif isinstance(item, dict):
+                        _add_widget_asset(item.get('src'))
+            raw_tex = options.get('textures')
+            if isinstance(raw_tex, dict):
+                for val in raw_tex.values():
+                    _add_widget_asset(val)
+        elif wname == 'music-player':
+            _add_widget_asset(options.get('src'))
+            raw_tracks = options.get('tracks')
+            if isinstance(raw_tracks, list):
+                for tr in raw_tracks:
+                    if isinstance(tr, dict):
+                        _add_widget_asset(tr.get('src') or tr.get('url') or tr.get('file'))
     return list(dict.fromkeys(out))
 
 
