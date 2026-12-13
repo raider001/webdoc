@@ -37,6 +37,7 @@ ALL_SCOPES = (
 ALL_SCOPES_SET = frozenset(ALL_SCOPES)
 ADMIN_ONLY_SCOPES = frozenset({"docs:restore"})
 ACL_REQUIRED_SCOPES = frozenset({"acl:write"})
+_UNSET = object()
 
 
 def _sha256_hex(text):
@@ -143,6 +144,8 @@ def public_token(rec):
         "pathPrefixes": list(rec.get("pathPrefixes") or []),
         "createdAt": rec.get("createdAt") or "",
         "createdBy": rec.get("createdBy") or "",
+        "updatedAt": rec.get("updatedAt") or "",
+        "updatedBy": rec.get("updatedBy") or "",
         "expiresAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exp)) if exp else "",
         "expired": bool(exp and now >= exp),
         "revoked": bool(rec.get("revoked")),
@@ -209,6 +212,8 @@ class TokenStore:
                     "pathPrefixes": _clean_prefixes(rec.get("pathPrefixes")),
                     "createdAt": str(rec.get("createdAt") or ""),
                     "createdBy": str(rec.get("createdBy") or ""),
+                    "updatedAt": str(rec.get("updatedAt") or ""),
+                    "updatedBy": str(rec.get("updatedBy") or ""),
                     "expiresAt": float(rec.get("expiresAt") or 0),
                     "revoked": bool(rec.get("revoked")),
                     "lastUsedAt": str(rec.get("lastUsedAt") or ""),
@@ -275,6 +280,8 @@ class TokenStore:
                 "pathPrefixes": _clean_prefixes(path_prefixes),
                 "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
                 "createdBy": str(created_by or owner).strip(),
+                "updatedAt": "",
+                "updatedBy": "",
                 "expiresAt": now + days * 86400.0,
                 "revoked": False,
                 "lastUsedAt": "",
@@ -329,6 +336,56 @@ class TokenStore:
             self._maybe_reload()
             rec = self._tokens.get(str(token_id or "").strip())
             return dict(rec) if rec else None
+
+    def update(self, token_id, *, owner=None, name=_UNSET, scopes=_UNSET,
+               projects=_UNSET, sources=_UNSET, path_prefixes=_UNSET, updated_by=None):
+        """Update an active token's label/scopes/project/source/prefix confinement in place.
+
+        Leaves id, owner, secretHash, expiry, and creation metadata untouched.
+        Returns `(public_record, None)` on success or `(None, error_message)`.
+        """
+        tid = str(token_id or "").strip()
+        owner_lc = webdoc_auth.normalize_username(owner) if owner else None
+        now = time.time()
+        with self._lock:
+            self._maybe_reload()
+            rec = self._tokens.get(tid)
+            if not rec:
+                return None, "token not found"
+            if owner_lc is not None and rec["ownerLc"] != owner_lc:
+                return None, "token not found"
+            if rec.get("revoked"):
+                return None, "Cannot update a revoked token."
+            if rec.get("expiresAt", 0) <= now:
+                return None, "Cannot update an expired token."
+
+            new_name = rec["name"]
+            if name is not _UNSET:
+                cleaned_label = webdoc_auth.clean_display_name(name, "")
+                if not cleaned_label:
+                    return None, "A token name is required."
+                new_name = cleaned_label[:64]
+
+            new_scopes = rec["scopes"]
+            if scopes is not _UNSET:
+                cleaned_scopes = _clean_scopes(scopes)
+                if not cleaned_scopes:
+                    return None, "At least one valid scope is required."
+                new_scopes = cleaned_scopes
+
+            new_projects = rec["projects"] if projects is _UNSET else _clean_names(projects)
+            new_sources = rec["sources"] if sources is _UNSET else _clean_names(sources)
+            new_prefixes = rec["pathPrefixes"] if path_prefixes is _UNSET else _clean_prefixes(path_prefixes)
+
+            rec["name"] = new_name
+            rec["scopes"] = new_scopes
+            rec["projects"] = new_projects
+            rec["sources"] = new_sources
+            rec["pathPrefixes"] = new_prefixes
+            rec["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+            rec["updatedBy"] = str(updated_by or rec["owner"]).strip()
+            self._save()
+            return public_token(rec), None
 
     def revoke(self, token_id, *, owner=None):
         """Revoke one token. If owner is given, require ownership."""

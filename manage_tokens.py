@@ -3,6 +3,7 @@
 
 Usage:
     python -B manage_tokens.py --config config.json create --owner alice --name "Claude IDE" --scopes docs:read,docs:write --days 30
+    python -B manage_tokens.py --config config.json update --id <token_id> --scopes docs:read,docs:write,assets:write --projects default,RTS
     python -B manage_tokens.py --config config.json list
     python -B manage_tokens.py --config config.json revoke --id <token_id>
     python -B manage_tokens.py --config config.json reset-totp --username alice
@@ -33,6 +34,14 @@ def main():
 
     p_list = sub.add_parser("list", help="List API tokens")
     p_list.add_argument("--owner", default=None, help="Filter by owner username")
+
+    p_update = sub.add_parser("update", help="Update an active API token's label, scopes, projects, sources, or prefixes")
+    p_update.add_argument("--id", required=True, help="Token ID (12-char hex)")
+    p_update.add_argument("--name", default=None, help="New human label for this token")
+    p_update.add_argument("--scopes", default=None, help="Comma-separated scopes (replaces existing scopes)")
+    p_update.add_argument("--projects", default=None, help="Comma-separated allowed project names (pass empty string to allow all)")
+    p_update.add_argument("--sources", default=None, help="Comma-separated allowed source names (pass empty string to allow all)")
+    p_update.add_argument("--prefixes", default=None, help="Comma-separated allowed '<source>/<dir>' prefixes (pass empty string to clear)")
 
     p_revoke = sub.add_parser("revoke", help="Revoke an API token by ID")
     p_revoke.add_argument("--id", required=True, help="Token ID (12-char hex)")
@@ -79,6 +88,31 @@ def main():
             print("%s  %-7s  owner=%-16s  expires=%s  scopes=%s  name=%s" % (
                 r["id"], status, r["owner"], r["expiresAt"], ",".join(r["scopes"]), r["name"]
             ))
+        return
+
+    if args.cmd == "update":
+        kwargs = {"updated_by": "cli"}
+        if args.name is not None:
+            kwargs["name"] = args.name
+        if args.scopes is not None:
+            kwargs["scopes"] = [s.strip() for s in args.scopes.split(",") if s.strip()]
+        if args.projects is not None:
+            kwargs["projects"] = [s.strip() for s in args.projects.split(",") if s.strip()]
+        if args.sources is not None:
+            kwargs["sources"] = [s.strip() for s in args.sources.split(",") if s.strip()]
+        if args.prefixes is not None:
+            kwargs["path_prefixes"] = [s.strip() for s in args.prefixes.split(",") if s.strip()]
+        info, err = tokens.update(args.id, **kwargs)
+        if not info:
+            parser.error(err)
+        print("Token updated (changes apply immediately):")
+        print("  ID:       %s" % info["id"])
+        print("  Owner:    %s" % info["owner"])
+        print("  Name:     %s" % info["name"])
+        print("  Projects: %s" % (", ".join(info["projects"]) or "(all accessible)"))
+        print("  Scopes:   %s" % ", ".join(info["scopes"]))
+        if info["pathPrefixes"]:
+            print("  Prefixes: %s" % ", ".join(info["pathPrefixes"]))
         return
 
     if args.cmd == "revoke":

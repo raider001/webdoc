@@ -554,6 +554,8 @@ class MutationHandler:
             return self._asset_put_stream(path[len("/api/assets/"):])
         if not self._guard_mutation():
             return
+        if path.startswith("/api/auth/tokens/"):
+            return self._tokens_put(path[len("/api/auth/tokens/"):].strip("/"))
         if path.startswith("/api/tests/"):
             return self._tests_put(path[len("/api/tests/"):])
         if path.startswith("/api/auto/"):
@@ -1566,11 +1568,99 @@ class MutationHandler:
         return self._json(404, {"error": "unknown project action"})
 
     # -- Scoped API / MCP Token Management -----------------------------------
+    def _validate_token_scopes_and_confinement(self, cfg, target_principal, body, *, existing=None):
+        """Validate requested token scopes, projects, sources, and pathPrefixes.
+
+        Returns `(parsed_dict, None)` or `(None, (status, error_msg))`.
+        When `existing` is None (create), scopes default to `["docs:read"]`.
+        When `existing` is a stored token record (update), omitted keys stay unset.
+        """
+        out = {}
+
+        if existing is None or "scopes" in body:
+            raw_scopes = body.get("scopes") if "scopes" in body else ["docs:read"]
+            if not isinstance(raw_scopes, list):
+                return None, (400, "scopes must be a list")
+            requested = {str(s).strip().lower() for s in raw_scopes if str(s).strip()}
+            if not requested or not requested.issubset(webdoc_tokens.ALL_SCOPES_SET):
+                return None, (400, "invalid scope requested")
+            # Enforce least privilege: never grant a scope the owner cannot exercise.
+            if (requested & webdoc_tokens.ADMIN_ONLY_SCOPES) and not target_principal.admin:
+                return None, (403, "docs:restore scope requires an administrator account")
+            if ("acl:write" in requested) and not (
+                webdoc_access.can_edit_acl(cfg, target_principal) or bool(target_principal.domain_scopes)
+            ):
+                return None, (403, "acl:write scope requires access-management rights")
+            already_had_runs = bool(existing and "runs:execute" in (existing.get("scopes") or ()))
+            if ("runs:execute" in requested) and not self.principal.admin and not already_had_runs:
+                return None, (403, "only administrators may mint runs:execute tokens")
+            out["scopes"] = [s for s in webdoc_tokens.ALL_SCOPES if s in requested]
+
+        if "projects" in body:
+            raw_projects = body.get("projects")
+            if raw_projects is None:
+                out["projects"] = []
+            else:
+                if not isinstance(raw_projects, list):
+                    return None, (400, "projects must be a list")
+                cleaned_projs = [str(p).strip() for p in raw_projects if str(p).strip()]
+                if cleaned_projs:
+                    root_cfg = type(self).config
+                    visible_by_name = {
+                        p["name"]: p for p in (root_cfg.get("projects") or ())
+                        if self._project_visible_to_caller(p)
+                    }
+                    invalid = [p for p in cleaned_projs if p not in visible_by_name]
+                    if invalid:
+                        return None, (400, "Unknown or inaccessible project(s): " + ", ".join(invalid))
+                    out["projects"] = list(dict.fromkeys(cleaned_projs))
+                else:
+                    out["projects"] = []
+
+        if "sources" in body:
+            raw_sources = body.get("sources")
+            if raw_sources is None:
+                out["sources"] = []
+            elif not isinstance(raw_sources, list):
+                return None, (400, "sources must be a list")
+            else:
+                cleaned_sources = []
+                for raw_s in raw_sources:
+                    s = str(raw_s or "").strip()
+                    if not s:
+                        continue
+                    if not re.fullmatch(r"[A-Za-z0-9_-]+", s):
+                        return None, (400, "invalid source name: " + s)
+                    if s not in cleaned_sources:
+                        cleaned_sources.append(s)
+                out["sources"] = cleaned_sources
+
+        if "pathPrefixes" in body:
+            raw_prefixes = body.get("pathPrefixes")
+            if raw_prefixes is None:
+                out["pathPrefixes"] = []
+            elif not isinstance(raw_prefixes, list):
+                return None, (400, "pathPrefixes must be a list")
+            else:
+                cleaned_prefixes = []
+                for raw_p in raw_prefixes[:64]:
+                    p = str(raw_p or "").replace("\\", "/").strip().strip("/")
+                    if not p:
+                        continue
+                    segs = p.split("/")
+                    if ".." in segs or any(seg.startswith(".") for seg in segs):
+                        return None, (400, "invalid path prefix: " + p)
+                    if p not in cleaned_prefixes:
+                        cleaned_prefixes.append(p)
+                out["pathPrefixes"] = cleaned_prefixes
+
+        return out, None
+
     def _tokens_post(self):
         cfg = self.config["auth"]
         if not cfg.enabled or self.tokens is None:
             return self._json(404, {"error": "tokens unavailable"})
-        if not self.principal.authenticated:
+        if not self.principal.authenticated or self.principal.token is not None:
             return self._json(401, {"error": "Sign in first."})
         body = self._read_json(MAX_AUTH_BODY)
         if body is None:
@@ -1585,44 +1675,18 @@ class MutationHandler:
         dom_store = getattr(self, "domains", None)
         dom_scopes = dom_store.admin_scopes_for(rec["username"]) if dom_store else ()
         target_principal = webdoc_auth.make_principal(cfg, rec, domain_scopes=dom_scopes)
-        scopes = body.get("scopes") or ["docs:read"]
-        if not isinstance(scopes, list):
-            return self._json(400, {"error": "scopes must be a list"})
-        requested = {str(s).strip().lower() for s in scopes}
-        if not requested or not requested.issubset(webdoc_tokens.ALL_SCOPES_SET):
-            return self._json(400, {"error": "invalid scope requested"})
-        # Enforce least privilege: never mint a scope the owner cannot exercise.
-        if (requested & webdoc_tokens.ADMIN_ONLY_SCOPES) and not target_principal.admin:
-            return self._json(403, {"error": "docs:restore scope requires an administrator account"})
-        if ("acl:write" in requested) and not (webdoc_access.can_edit_acl(cfg, target_principal) or bool(target_principal.domain_scopes)):
-            return self._json(403, {"error": "acl:write scope requires access-management rights"})
-        if ("runs:execute" in requested) and not self.principal.admin:
-            return self._json(403, {"error": "only administrators may mint runs:execute tokens"})
-        raw_projects = body.get("projects")
-        validated_projects = None
-        if raw_projects is not None:
-            if not isinstance(raw_projects, list):
-                return self._json(400, {"error": "projects must be a list"})
-            cleaned_projs = [str(p).strip() for p in raw_projects if str(p).strip()]
-            if cleaned_projs:
-                root_cfg = type(self).config
-                visible_by_name = {
-                    p["name"]: p for p in (root_cfg.get("projects") or ())
-                    if self._project_visible_to_caller(p)
-                }
-                invalid = [p for p in cleaned_projs if p not in visible_by_name]
-                if invalid:
-                    return self._json(400, {"error": "Unknown or inaccessible project(s): " + ", ".join(invalid)})
-                validated_projects = list(dict.fromkeys(cleaned_projs))
+        parsed, err = self._validate_token_scopes_and_confinement(cfg, target_principal, body)
+        if err:
+            return self._json(err[0], {"error": err[1]})
         raw_token, info = self.tokens.create(
             rec["username"],
             body.get("name"),
-            list(requested),
+            parsed["scopes"],
             created_by=self.principal.username,
             expires_days=body.get("expiresDays", 30),
-            projects=validated_projects,
-            sources=body.get("sources"),
-            path_prefixes=body.get("pathPrefixes"),
+            projects=parsed.get("projects") or None,
+            sources=parsed.get("sources") or None,
+            path_prefixes=parsed.get("pathPrefixes") or None,
         )
         if not raw_token:
             return self._json(400, {"error": info})
@@ -1630,6 +1694,83 @@ class MutationHandler:
                     detail={"owner": rec["username"], "scopes": info["scopes"],
                             "projects": info.get("projects") or [], "name": info["name"]})
         return self._json(201, {"ok": True, "token": raw_token, "record": info})
+
+    def _tokens_put(self, token_id):
+        """PUT /api/auth/tokens/<id> -> update an active token's label, projects, scopes, or path prefixes."""
+        cfg = self.config["auth"]
+        if not cfg.enabled or self.tokens is None:
+            return self._json(404, {"error": "tokens unavailable"})
+        if not self.principal.authenticated or self.principal.token is not None:
+            return self._json(401, {"error": "Sign in first."})
+        if not re.fullmatch(r"[a-f0-9]{12}", str(token_id or "")):
+            return self._json(404, {"error": "token not found"})
+        body = self._read_json(MAX_AUTH_BODY)
+        if body is None:
+            return self._json(400, {"error": "invalid request"})
+        existing = self.tokens.get(token_id)
+        if not existing:
+            return self._json(404, {"error": "token not found"})
+        same_owner = webdoc_auth.normalize_username(existing["owner"]) == webdoc_auth.normalize_username(self.principal.username)
+        if not same_owner and not self.principal.admin:
+            return self._json(404, {"error": "token not found"})
+        if existing.get("revoked"):
+            return self._json(400, {"error": "Cannot update a revoked token."})
+        if existing.get("expiresAt", 0) <= time.time():
+            return self._json(400, {"error": "Cannot update an expired token."})
+        owner_rec = self.users.get(existing["owner"])
+        if not owner_rec or owner_rec.get("disabled"):
+            return self._json(400, {"error": "Token owner account is disabled or missing."})
+        dom_store = getattr(self, "domains", None)
+        dom_scopes = dom_store.admin_scopes_for(owner_rec["username"]) if dom_store else ()
+        target_principal = webdoc_auth.make_principal(cfg, owner_rec, domain_scopes=dom_scopes)
+
+        parsed, err = self._validate_token_scopes_and_confinement(cfg, target_principal, body, existing=existing)
+        if err:
+            return self._json(err[0], {"error": err[1]})
+
+        update_kwargs = {
+            "owner": None if self.principal.admin else self.principal.username,
+            "updated_by": self.principal.username,
+        }
+        if "name" in body:
+            update_kwargs["name"] = body.get("name")
+        if "scopes" in parsed:
+            update_kwargs["scopes"] = parsed["scopes"]
+        if "projects" in parsed:
+            update_kwargs["projects"] = parsed["projects"]
+        if "sources" in parsed:
+            update_kwargs["sources"] = parsed["sources"]
+        if "pathPrefixes" in parsed:
+            update_kwargs["path_prefixes"] = parsed["pathPrefixes"]
+
+        updated, uerr = self.tokens.update(token_id, **update_kwargs)
+        if not updated:
+            status = 404 if uerr == "token not found" else 400
+            return self._json(status, {"error": uerr})
+
+        self._audit(
+            "token.update",
+            resource=token_id,
+            outcome="allow",
+            detail={
+                "owner": existing["owner"],
+                "before": {
+                    "name": existing.get("name"),
+                    "scopes": list(existing.get("scopes") or ()),
+                    "projects": list(existing.get("projects") or ()),
+                    "sources": list(existing.get("sources") or ()),
+                    "pathPrefixes": list(existing.get("pathPrefixes") or ()),
+                },
+                "after": {
+                    "name": updated.get("name"),
+                    "scopes": list(updated.get("scopes") or ()),
+                    "projects": list(updated.get("projects") or ()),
+                    "sources": list(updated.get("sources") or ()),
+                    "pathPrefixes": list(updated.get("pathPrefixes") or ()),
+                },
+            },
+        )
+        return self._json(200, {"ok": True, "record": updated})
 
     def _tokens_delete(self, token_id):
         cfg = self.config["auth"]

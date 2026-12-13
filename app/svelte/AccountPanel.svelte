@@ -6,7 +6,7 @@
 <script lang="ts">
   import {
     changePassword, setupTotp, confirmTotp, disableTotp,
-    listTokens, createToken, revokeToken, formatDomainScope,
+    listTokens, createToken, updateToken, revokeToken, formatDomainScope,
   } from '/js/auth.js';
   import type { QrMatrix, ApiTokenRecord, TokenProjectOption } from '/js/auth.js';
   import { uniqueStrings } from '/js/lists.js';
@@ -65,6 +65,12 @@
   let tokenMsg = $state('');
   let tokenMsgKind: '' | 'is-error' | 'is-ok' = $state('');
   let tokenBusy = $state(false);
+  let editingTokenId: string | null = $state(null);
+  let editTokenName = $state('');
+  let editTokenProjects: string[] = $state([]);
+  let editTokenScopes: string[] = $state([]);
+  let editTokenPrefixes = $state('');
+  let editTokenBusy = $state(false);
 
   async function refreshTokens(): Promise<void> {
     const res = await listTokens();
@@ -182,9 +188,64 @@
 
   async function onRevokeToken(id: string): Promise<void> {
     if (!window.confirm('Revoke API token ' + id + '? Any MCP client using it will immediately lose access.')) return;
+    if (editingTokenId === id) editingTokenId = null;
     const r = await revokeToken(id);
     tokenMsgKind = r.ok ? 'is-ok' : 'is-error';
     tokenMsg = r.ok ? 'Token revoked.' : (r.error || 'Could not revoke token.');
+    refreshTokens();
+  }
+
+  function startEditToken(tok: ApiTokenRecord): void {
+    editingTokenId = tok.id;
+    editTokenName = tok.name;
+    editTokenProjects = [...(tok.projects || [])];
+    editTokenScopes = [...(tok.scopes || [])];
+    editTokenPrefixes = (tok.pathPrefixes || []).join(', ');
+    tokenMsg = '';
+  }
+
+  function cancelEditToken(): void {
+    editingTokenId = null;
+  }
+
+  function toggleEditProject(projectName: string, checked: boolean): void {
+    editTokenProjects = checked
+      ? uniqueStrings([...editTokenProjects, projectName])
+      : editTokenProjects.filter(p => p !== projectName);
+  }
+
+  function toggleEditScope(scope: string, checked: boolean): void {
+    editTokenScopes = checked
+      ? uniqueStrings([...editTokenScopes, scope])
+      : editTokenScopes.filter(s => s !== scope);
+  }
+
+  function staleProjectsForEdit(): string[] {
+    const known = new Set(availableProjects.map(p => p.name));
+    return editTokenProjects.filter(slug => !known.has(slug));
+  }
+
+  async function onSaveTokenEdit(ev: SubmitEvent): Promise<void> {
+    ev.preventDefault();
+    if (!editingTokenId) return;
+    editTokenBusy = true;
+    tokenMsg = '';
+    const prefixes = editTokenPrefixes.split(',').map(s => s.trim()).filter(Boolean);
+    const r = await updateToken(editingTokenId, {
+      name: editTokenName.trim(),
+      projects: editTokenProjects,
+      scopes: editTokenScopes,
+      pathPrefixes: prefixes,
+    });
+    editTokenBusy = false;
+    if (!r.ok) {
+      tokenMsgKind = 'is-error';
+      tokenMsg = r.error || 'Could not update token.';
+      return;
+    }
+    editingTokenId = null;
+    tokenMsgKind = 'is-ok';
+    tokenMsg = 'Token permissions updated — changes apply immediately.';
     refreshTokens();
   }
 </script>
@@ -343,20 +404,92 @@
       {#if tokens && tokens.length}
         <div class="auth-token-list">
           {#each tokens as tok (tok.id)}
-            <div class="auth-token-row" class:is-revoked={tok.revoked || tok.expired}>
-              <div class="auth-token-meta">
-                <strong>{tok.name}</strong> <code>{tok.id}</code>
-                {#if isAdmin && tok.owner !== username}<span class="auth-muted">(@{tok.owner})</span>{/if}
-                <div class="auth-muted">
-                  Projects: {tok.projects && tok.projects.length ? tok.projects.map(projectTitle).join(', ') : 'All accessible'} ·
-                  Scopes: {tok.scopes.join(', ')} · Expires: {tok.expiresAt.slice(0, 10)}
-                  {#if tok.pathPrefixes.length} · Prefixes: {tok.pathPrefixes.join(', ')}{/if}
+            <div class="auth-token-card" class:is-revoked={tok.revoked || tok.expired} class:is-editing={editingTokenId === tok.id}>
+              <div class="auth-token-head">
+                <div class="auth-token-meta">
+                  <strong>{tok.name}</strong> <code>{tok.id}</code>
+                  {#if isAdmin && tok.owner !== username}<span class="auth-muted">(@{tok.owner})</span>{/if}
+                  <div class="auth-muted">
+                    Projects: {tok.projects && tok.projects.length ? tok.projects.map(projectTitle).join(', ') : 'All accessible'} ·
+                    Scopes: {tok.scopes.join(', ')} · Expires: {tok.expiresAt.slice(0, 10)}
+                    {#if tok.pathPrefixes.length} · Prefixes: {tok.pathPrefixes.join(', ')}{/if}
+                  </div>
                 </div>
+                {#if !tok.revoked && !tok.expired}
+                  <div class="auth-token-actions">
+                    <button
+                      class="btn btn-sm"
+                      type="button"
+                      onclick={() => editingTokenId === tok.id ? cancelEditToken() : startEditToken(tok)}
+                    >{editingTokenId === tok.id ? 'Close' : 'Edit'}</button>
+                    <button class="btn btn-danger btn-sm" type="button" onclick={() => onRevokeToken(tok.id)}>Revoke</button>
+                  </div>
+                {:else}
+                  <span class="auth-badge is-warn">{tok.revoked ? 'Revoked' : 'Expired'}</span>
+                {/if}
               </div>
-              {#if !tok.revoked && !tok.expired}
-                <button class="btn btn-danger btn-sm" type="button" onclick={() => onRevokeToken(tok.id)}>Revoke</button>
-              {:else}
-                <span class="auth-badge is-warn">{tok.revoked ? 'Revoked' : 'Expired'}</span>
+              {#if editingTokenId === tok.id && !tok.revoked && !tok.expired}
+                <form class="auth-token-editor" onsubmit={onSaveTokenEdit}>
+                  <div class="modal-field">
+                    <label for="{uid}-edit-name-{tok.id}">Token label</label>
+                    <input type="text" id="{uid}-edit-name-{tok.id}" required bind:value={editTokenName} />
+                  </div>
+                  {#if availableProjects.length || staleProjectsForEdit().length}
+                    <div class="modal-field">
+                      <span class="auth-field-label">Allowed projects</span>
+                      <p class="auth-field-hint">Leave all unchecked to allow every project the owner can access.</p>
+                      <div class="auth-project-list">
+                        {#each availableProjects as proj (proj.name)}
+                          <label class="auth-project-item">
+                            <input
+                              type="checkbox"
+                              checked={editTokenProjects.includes(proj.name)}
+                              onchange={ev => toggleEditProject(proj.name, ev.currentTarget.checked)}
+                            />
+                            <span>{proj.title}</span>
+                            {#if proj.title !== proj.name}<code class="auth-project-slug">{proj.name}</code>{/if}
+                          </label>
+                        {/each}
+                        {#each staleProjectsForEdit() as slug (slug)}
+                          <label class="auth-project-item">
+                            <input
+                              type="checkbox"
+                              checked={editTokenProjects.includes(slug)}
+                              onchange={ev => toggleEditProject(slug, ev.currentTarget.checked)}
+                            />
+                            <code class="auth-project-slug">{slug}</code>
+                          </label>
+                        {/each}
+                      </div>
+                    </div>
+                  {/if}
+                  <div class="modal-field">
+                    <span class="auth-field-label">Scopes</span>
+                    <div class="auth-scope-list">
+                      {#each allScopes as scope (scope)}
+                        <label class="auth-scope-item">
+                          <input
+                            type="checkbox"
+                            checked={editTokenScopes.includes(scope)}
+                            onchange={ev => toggleEditScope(scope, ev.currentTarget.checked)}
+                          />
+                          <code>{scope}</code>
+                        </label>
+                      {/each}
+                    </div>
+                  </div>
+                  <details class="auth-advanced" open={Boolean(editTokenPrefixes.trim())}>
+                    <summary>Advanced: folder / path prefixes</summary>
+                    <div class="modal-field">
+                      <label for="{uid}-edit-pre-{tok.id}">Optional path prefixes (comma-separated, e.g. Docs/engineering)</label>
+                      <input type="text" id="{uid}-edit-pre-{tok.id}" placeholder="Leave blank for entire allowed project(s)" bind:value={editTokenPrefixes} />
+                    </div>
+                  </details>
+                  <div class="auth-actions">
+                    <button class="btn btn-primary btn-sm" type="submit" disabled={editTokenBusy || !editTokenScopes.length}>Save changes</button>
+                    <button class="btn btn-sm" type="button" onclick={cancelEditToken} disabled={editTokenBusy}>Cancel</button>
+                  </div>
+                </form>
               {/if}
             </div>
           {/each}

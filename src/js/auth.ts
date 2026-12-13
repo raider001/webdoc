@@ -34,6 +34,8 @@ export interface ApiTokenRecord {
   pathPrefixes: string[];
   createdAt: string;
   createdBy: string;
+  updatedAt?: string;
+  updatedBy?: string;
   expiresAt: string;
   expired: boolean;
   revoked: boolean;
@@ -851,6 +853,23 @@ export async function listTokens(): Promise<TokensResponse | null> {
 
 export async function createToken(payload: Record<string, unknown>): Promise<AuthReply> {
   return postAuth('/api/auth/tokens', payload);
+}
+
+export async function updateToken(tokenId: string, payload: Record<string, unknown>): Promise<AuthReply> {
+  try {
+    const res = await apiFetch('/api/auth/tokens/' + encodeURIComponent(tokenId), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    let body: Partial<AuthReply> = {};
+    try { body = await res.json(); } catch (e) {}
+    return res.ok
+      ? Object.assign({ ok: true }, body)
+      : Object.assign({ ok: false, error: body.error || ('Request failed (' + res.status + ')') }, body);
+  } catch (e) {
+    return { ok: false, error: 'Could not reach the server. ' + (errorMessage(e) || '') };
+  }
 }
 
 export async function revokeToken(tokenId: string): Promise<AuthReply> {
