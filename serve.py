@@ -349,12 +349,15 @@ def load_config(path):
         propagate_via = ["next"]
     # The account files must never be reachable through a source mount, however the
     # operator has arranged their folders.
-    for sensitive_dir in {
+    sensitive_dirs = {
         auth.auth_dir,
         os.path.dirname(auth.groups_file),
         os.path.dirname(auth.domains_file),
         os.path.dirname(auth.projects_file),
-    }:
+    }
+    if auth.sessions_file:
+        sensitive_dirs.add(os.path.dirname(auth.sessions_file))
+    for sensitive_dir in sensitive_dirs:
         if _within(sensitive_dir, APP_DIR) or _within(APP_DIR, sensitive_dir):
             raise SystemExit(
                 "config error: the auth folder %s overlaps the served app folder %s; "
@@ -382,7 +385,7 @@ def load_config(path):
                 "config error: projectsDir %s overlaps APP_DIR, auth folder, or a configured source" % projects_dir
             )
         projects_dir = None
-    for sensitive_file in [auth.tokens_file, auth.audit_file, auth.smtp.sink_file]:
+    for sensitive_file in [auth.tokens_file, auth.sessions_file, auth.audit_file, auth.smtp.sink_file]:
         if not sensitive_file:
             continue
         if _within(sensitive_file, APP_DIR):
@@ -3638,7 +3641,10 @@ def setup_auth(cfg, host):
     sync_dynamic_projects(cfg, DocHandler)
     DocHandler.domains = webdoc_domains.DomainStore(auth.domains_file, cfg["projects"])
     DocHandler.sessions = webdoc_auth.SessionStore(
-        idle_seconds=auth.session_idle_minutes * 60, absolute_seconds=auth.session_max_hours * 3600)
+        idle_seconds=auth.session_idle_minutes * 60,
+        absolute_seconds=auth.session_max_hours * 3600,
+        path=auth.sessions_file,
+    )
     DocHandler.otps = webdoc_auth.OtpStore(
         ttl_seconds=auth.otp_ttl_seconds, cooldown_seconds=auth.otp_cooldown_seconds, digits=auth.otp_digits)
     DocHandler.challenges = webdoc_auth.ChallengeStore()
@@ -3660,6 +3666,10 @@ def setup_auth(cfg, host):
         n, auth.login_mode, auth.totp_policy,
         "registration open" if auth.allow_registration else "registration closed"))
     print("        accounts: %s" % auth.users_file)
+    idle_desc = ("%dm idle / " % auth.session_idle_minutes) if auth.session_idle_minutes > 0 else "no idle timeout, "
+    print("        sessions: %s%dh lifetime (%s)" % (
+        idle_desc, auth.session_max_hours,
+        ("persisted: " + auth.sessions_file) if auth.sessions_file else "in-memory"))
     print("        groups:   %s" % (", ".join(auth.known_groups()) or "(none declared)"))
     if mcp_cfg.get("enabled"):
         print("  mcp:  ENABLED at POST /mcp (Bearer API tokens only)")

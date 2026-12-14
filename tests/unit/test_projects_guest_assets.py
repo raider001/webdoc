@@ -470,6 +470,77 @@ class TestProjectsGuestAndHardenedAssets(unittest.TestCase):
             self.assertTrue(res.get("isError"), f"expected denial for {forbidden_id}")
             self.assertEqual(json.loads(res["content"][0]["text"])["status"], 403)
 
+    def test_configurable_persistent_sessions(self):
+        # 1. Defaults: no idle timeout, 168h (7 day) lifetime, persisted in auth_dir/sessions.json.
+        cfg_default = webdoc_auth.AuthConfig({"enabled": True}, self.tmp)
+        self.assertEqual(cfg_default.session_idle_minutes, 0)
+        self.assertEqual(cfg_default.session_max_hours, 168)
+        self.assertEqual(cfg_default.sessions_file, os.path.join(cfg_default.auth_dir, "sessions.json"))
+
+        # Explicit opt-out of persistence and explicit idle timeout still work.
+        cfg_ephemeral = webdoc_auth.AuthConfig({
+            "enabled": True, "sessionIdleMinutes": 30, "sessionMaxHours": 48, "sessionsFile": False,
+        }, self.tmp)
+        self.assertEqual(cfg_ephemeral.session_idle_minutes, 30)
+        self.assertEqual(cfg_ephemeral.session_max_hours, 48)
+        self.assertIsNone(cfg_ephemeral.sessions_file)
+
+        # 2. With idle_seconds=0, a session survives long idle gaps and persists across restarts
+        #    without ever writing raw cookie tokens to disk.
+        sess_path = os.path.join(self.auth_dir, "test-sessions.json")
+        store1 = webdoc_auth.SessionStore(idle_seconds=0, absolute_seconds=168 * 3600, path=sess_path)
+        tok, csrf = store1.create("admin")
+        self.assertTrue(os.path.isfile(sess_path))
+        with open(sess_path, encoding="utf-8") as fh:
+            raw_disk = fh.read()
+        self.assertNotIn(tok, raw_disk)
+        self.assertIn(webdoc_auth.SessionStore._digest(tok), raw_disk)
+
+        # Simulate 50 hours of idle time (still well within 168h absolute lifetime).
+        digest = webdoc_auth.SessionStore._digest(tok)
+        store1._by_digest[digest]["seen"] -= 50 * 3600
+        store1._by_digest[digest]["created"] -= 50 * 3600
+        store1._save_locked()
+
+        # Simulate server restart: fresh SessionStore reloads the active session.
+        store2 = webdoc_auth.SessionStore(idle_seconds=0, absolute_seconds=168 * 3600, path=sess_path)
+        loaded = store2.get(tok)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["username"], "admin")
+        self.assertEqual(loaded["csrf"], csrf)
+
+        # Once created age exceeds 168h, session expires and is evicted from disk.
+        store2._by_digest[digest]["created"] -= 120 * 3600
+        self.assertIsNone(store2.get(tok))
+        store3 = webdoc_auth.SessionStore(idle_seconds=0, absolute_seconds=168 * 3600, path=sess_path)
+        self.assertIsNone(store3.get(tok))
+
+        # Logout / destroy_user removes sessions from disk immediately.
+        tok_a, _ = store3.create("alice")
+        store3.destroy_user("alice")
+        store4 = webdoc_auth.SessionStore(idle_seconds=0, absolute_seconds=168 * 3600, path=sess_path)
+        self.assertIsNone(store4.get(tok_a))
+
+        # 3. Explicit positive idle_seconds still expires idle sessions.
+        idle_store = webdoc_auth.SessionStore(idle_seconds=600, absolute_seconds=168 * 3600)
+        tok_i, _ = idle_store.create("alice")
+        idle_store._by_digest[webdoc_auth.SessionStore._digest(tok_i)]["seen"] -= 700
+        self.assertIsNone(idle_store.get(tok_i))
+
+        # 4. load_config refuses sessionsFile placed inside a served source.
+        bad_cfg_path = os.path.join(self.tmp, "bad-sessions-config.json")
+        with open(bad_cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "sources": [{"name": "Docs", "path": self.docs_dir, "component": "DOC"}],
+                "auth": {
+                    "enabled": True,
+                    "usersFile": os.path.join(self.auth_dir, "users.json"),
+                    "sessionsFile": os.path.join(self.docs_dir, "sessions.json"),
+                },
+            }, fh)
+        with self.assertRaises(SystemExit):
+            serve.load_config(bad_cfg_path)
+
 
 if __name__ == "__main__":
     unittest.main()

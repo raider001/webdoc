@@ -7,7 +7,8 @@ It owns:
 
   * UserStore      - on-disk account file (JSON), scrypt/PBKDF2 password hashing,
                      unique emails, and encrypted-at-rest TOTP 2FA + recovery codes.
-  * SessionStore   - in-memory session tokens (SHA-256 keyed).
+  * SessionStore   - session tokens (SHA-256 keyed; optionally persisted to disk
+                     so logins survive server restarts cleanly).
   * OtpStore       - in-memory 8-digit CSPRNG email login codes (SHA-256 keyed,
                      10m TTL, single-use, 5-attempt cap, 60s resend cooldown).
   * ChallengeStore - in-memory short-lived 2FA login challenge tokens.
@@ -935,18 +936,109 @@ class ChallengeStore:
 
 # ---- sessions --------------------------------------------------------------
 class SessionStore:
-    """In-memory sessions keyed by SHA-256 of the token."""
+    """Session store keyed by SHA-256 of the cookie token.
 
-    def __init__(self, idle_seconds=3600, absolute_seconds=7 * 24 * 3600, max_sessions=20000):
-        self.idle = int(idle_seconds)
-        self.absolute = int(absolute_seconds)
+    When `idle_seconds <= 0`, idle expiry is disabled and sessions last for the
+    full `absolute_seconds` lifetime (one login per configured interval).
+    When `path` is provided, active hashed sessions are persisted atomically
+    (0600) so logins survive server restarts; only SHA-256 digests are written.
+    """
+
+    def __init__(self, idle_seconds=0, absolute_seconds=7 * 24 * 3600, max_sessions=20000,
+                 path=None, touch_save_interval=60):
+        self.idle = max(0, int(idle_seconds or 0))
+        self.absolute = max(1, int(absolute_seconds))
         self.max_sessions = int(max_sessions)
+        self.path = os.path.abspath(path) if path else None
+        self._touch_save_interval = max(1, int(touch_save_interval))
+        self._last_touch_save = 0.0
         self._lock = threading.RLock()
         self._by_digest = {}
+        if self.path:
+            try:
+                os.makedirs(os.path.dirname(self.path) or ".", mode=0o700, exist_ok=True)
+            except OSError:
+                os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            self._load()
 
     @staticmethod
     def _digest(token):
         return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+
+    def _is_expired(self, sess, now):
+        if now - sess["created"] > self.absolute:
+            return True
+        if self.idle > 0 and (now - sess["seen"] > self.idle):
+            return True
+        return False
+
+    def _load(self):
+        with self._lock:
+            try:
+                with open(self.path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (FileNotFoundError, OSError, ValueError):
+                self._by_digest = {}
+                return
+            raw_map = data.get("sessions") if isinstance(data, dict) else None
+            if not isinstance(raw_map, dict):
+                self._by_digest = {}
+                return
+            now = time.time()
+            loaded = {}
+            dropped = False
+            for digest, rec in raw_map.items():
+                if not isinstance(digest, str) or len(digest) != 64 or not isinstance(rec, dict):
+                    dropped = True
+                    continue
+                username = str(rec.get("username") or "").strip()
+                csrf = str(rec.get("csrf") or "").strip()
+                try:
+                    created = float(rec.get("created"))
+                    seen = float(rec.get("seen", created))
+                except (TypeError, ValueError):
+                    dropped = True
+                    continue
+                if not username or not csrf:
+                    dropped = True
+                    continue
+                entry = {
+                    "username": username,
+                    "user_lc": normalize_username(rec.get("user_lc") or username),
+                    "csrf": csrf,
+                    "created": created,
+                    "seen": seen,
+                }
+                if self._is_expired(entry, now):
+                    dropped = True
+                    continue
+                loaded[digest] = entry
+            self._by_digest = loaded
+            if dropped:
+                self._save_locked()
+
+    def _save_locked(self):
+        if not self.path:
+            return
+        payload = {"version": 1, "sessions": self._by_digest}
+        tmp = self.path + ".tmp"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except OSError:
+            handle = open(tmp, "w", encoding="utf-8")
+        try:
+            with handle as fh:
+                json.dump(payload, fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+        except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
 
     def create(self, username):
         token = secrets.token_urlsafe(32)
@@ -954,11 +1046,12 @@ class SessionStore:
         now = time.time()
         with self._lock:
             if len(self._by_digest) >= self.max_sessions:
-                self._sweep_locked(now, force=True)
+                self._sweep_locked(now, force=True, save=False)
             self._by_digest[self._digest(token)] = {
                 "username": username, "user_lc": normalize_username(username),
                 "csrf": csrf, "created": now, "seen": now,
             }
+            self._save_locked()
         return token, csrf
 
     def get(self, token, touch=True):
@@ -970,39 +1063,53 @@ class SessionStore:
             sess = self._by_digest.get(d)
             if not sess:
                 return None
-            if now - sess["seen"] > self.idle or now - sess["created"] > self.absolute:
+            if self._is_expired(sess, now):
                 del self._by_digest[d]
+                self._save_locked()
                 return None
             if touch:
                 sess["seen"] = now
+                if self.path and self.idle > 0 and (now - self._last_touch_save >= self._touch_save_interval):
+                    self._last_touch_save = now
+                    self._save_locked()
             return dict(sess)
 
     def destroy(self, token):
         with self._lock:
-            self._by_digest.pop(self._digest(token), None)
+            if self._by_digest.pop(self._digest(token), None) is not None:
+                self._save_locked()
 
     def destroy_user(self, username):
         lc = normalize_username(username)
         with self._lock:
-            for d in [k for k, v in self._by_digest.items() if v["user_lc"] == lc]:
+            removed = [k for k, v in self._by_digest.items() if v["user_lc"] == lc]
+            for d in removed:
                 del self._by_digest[d]
+            if removed:
+                self._save_locked()
 
     def destroy_all(self):
         with self._lock:
-            self._by_digest.clear()
+            if self._by_digest:
+                self._by_digest.clear()
+                self._save_locked()
 
     def sweep(self):
         with self._lock:
             self._sweep_locked(time.time())
 
-    def _sweep_locked(self, now, force=False):
-        for d in [k for k, v in self._by_digest.items()
-                  if now - v["seen"] > self.idle or now - v["created"] > self.absolute]:
+    def _sweep_locked(self, now, force=False, save=True):
+        removed = False
+        for d in [k for k, v in self._by_digest.items() if self._is_expired(v, now)]:
             del self._by_digest[d]
+            removed = True
         if force and len(self._by_digest) >= self.max_sessions:
             oldest = sorted(self._by_digest.items(), key=lambda kv: kv[1]["seen"])
             for d, _ in oldest[: max(1, len(oldest) // 10)]:
                 del self._by_digest[d]
+                removed = True
+        if removed and save:
+            self._save_locked()
 
     def count(self):
         with self._lock:
@@ -1490,7 +1597,15 @@ class AuthConfig:
         })
         self.group_store = None
 
-        self.session_idle_minutes = _clamp_int(raw.get("sessionIdleMinutes", 60), 5, 60 * 24 * 30)
+        raw_idle = raw.get("sessionIdleMinutes", 0)
+        if raw_idle is None or raw_idle is False or str(raw_idle).strip() in ("", "0"):
+            self.session_idle_minutes = 0
+        else:
+            try:
+                ival = int(raw_idle)
+            except (TypeError, ValueError):
+                ival = 0
+            self.session_idle_minutes = 0 if ival <= 0 else _clamp_int(ival, 5, 60 * 24 * 365)
         self.session_max_hours = _clamp_int(raw.get("sessionMaxHours", 168), 1, 24 * 365)
         self.password_min_length = _clamp_int(raw.get("passwordMinLength", 10), 8, 128)
         self.pbkdf2_iterations = _clamp_int(raw.get("pbkdf2Iterations", DEFAULT_ITERATIONS), MIN_ITERATIONS, 5000000)
@@ -1514,6 +1629,13 @@ class AuthConfig:
         self.projects_file = os.path.abspath(os.path.join(here, projects_file))
         tokens_file = raw.get("tokensFile") or os.path.join(self.auth_dir, "tokens.json")
         self.tokens_file = os.path.abspath(os.path.join(here, tokens_file))
+        raw_sessions_file = raw.get("sessionsFile", None)
+        if raw_sessions_file is False or (isinstance(raw_sessions_file, str) and not raw_sessions_file.strip()):
+            self.sessions_file = None
+        elif isinstance(raw_sessions_file, str):
+            self.sessions_file = os.path.abspath(os.path.join(here, raw_sessions_file.strip()))
+        else:
+            self.sessions_file = os.path.abspath(os.path.join(self.auth_dir, "sessions.json"))
         audit_file = raw.get("auditFile") or os.path.join(self.auth_dir, "audit.jsonl")
         self.audit_file = os.path.abspath(os.path.join(here, audit_file))
         self.audit_enabled = bool(raw.get("auditLog", True))

@@ -291,6 +291,7 @@ referenced by `adminGroups`, `defaultGroups`, `anonymousGroups`, `aclGroups`, or
 | `groupsFile` | string | `.webdoc-auth/groups.json` | Dynamic group store merged with seed `groups` at runtime (created/updated via Admin Console without server restart). Keep outside served sources. |
 | `domainsFile` | string | `.webdoc-auth/domains.json` | Project, source, and folder domain ACLs plus delegated Domain Admin assignments. Kept outside served sources. |
 | `tokensFile` | string | `.webdoc-auth/tokens.json` | Scoped Bearer API/MCP tokens store (hashes only). Kept outside served sources. |
+| `sessionsFile` | string / false | `.webdoc-auth/sessions.json` | Persisted login sessions store (SHA-256 token digests only, `0600`) so sign-ins survive restarts. Set to `false` or `""` to keep sessions strictly in memory. |
 | `auditFile` | string | `.webdoc-auth/audit.jsonl` | Append-only JSONL security audit log (auth events, admin doc/ACL changes, deletes, restores, token events). |
 | `auditLog` | bool | `true` | Enable JSONL security audit logging. |
 | `maxTokenDays` | int | `90` | Maximum lifetime (1–365 days) for newly minted API/MCP Bearer tokens. |
@@ -302,8 +303,8 @@ referenced by `adminGroups`, `defaultGroups`, `anonymousGroups`, `aclGroups`, or
 | `otpCooldownSeconds` | int | `60` | Minimum wait between Email OTP sends per address (5–600 seconds). |
 | `otpDigits` | int | `8` | Length of generated Email OTP codes (6–10 digits). |
 | `smtp` | object | — | Outbound mail settings for `email_otp` (`sink`: `"smtp"`/`"console"`/`"file"`/`"memory"`, `sinkFile`, `host`, `port`, `starttls`, `useSsl`, `allowInsecureRelay`, `username`, `passwordEnv`, `from`, `fromName`, `timeoutSec`). Accepts an optional `brand` object (`logoFile` inline PNG/JPEG/GIF CID attachment, `logoUrl`, `logoAlt`, `logoWidth`, `siteUrl`, `tagline`, `footerNote`, `bgColor`, `cardColor`, `borderColor`, `textColor`, `mutedColor`, `accentColor`, `accentSecondary`) to style the multipart HTML sign-in email. |
-| `sessionIdleMinutes` | int | `60` | Idle session timeout (5 to 43200 minutes). |
-| `sessionMaxHours` | int | `168` | Absolute session lifetime (1 to 8760 hours; default 7 days). |
+| `sessionIdleMinutes` | int | `0` | Optional idle session timeout (`0` disables idle expiry so logins last the full `sessionMaxHours`; otherwise 5 to 525600 minutes). |
+| `sessionMaxHours` | int | `168` | Configurable login lifetime in hours (1 to 8760 hours; default 168 hours / 7 days). |
 | `passwordMinLength` | int | `10` | Minimum password length (never below 8). |
 | `pbkdf2Iterations` | int | `600000` | Fallback PBKDF2-HMAC-SHA256 cost (`scrypt` is preferred automatically when OpenSSL exposes it). |
 | `maxLoginFailures` | int | `8` | Failed sign-ins per account before a lockout. The per-address limit is six times this, so one person's typing cannot lock out a whole office. |
@@ -313,8 +314,9 @@ referenced by `adminGroups`, `defaultGroups`, `anonymousGroups`, `aclGroups`, or
 | `securityHeaders` | bool | `true` | Send `Content-Security-Policy`, `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy`. |
 | `contentSecurityPolicy` | string | — | Add directives to the required baseline. A conflicting required directive or a script/style element override that weakens it prevents startup. The baseline permits only same-origin scripts/styles and the hashed theme script, with no `unsafe-inline`. |
 
-Sessions live in the server's memory and are never written to disk, so a restart
-signs everyone out — the safe default for a documentation server.
+Active sessions are stored by SHA-256 digest in `sessionsFile` (`0600`) so sign-ins
+survive restarts for their configured `sessionMaxHours` lifetime. Set `"sessionsFile": false`
+to keep sessions strictly in memory so restarts sign everyone out.
 
 ## Global deployment policy
 

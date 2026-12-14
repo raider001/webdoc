@@ -95,6 +95,7 @@
     "domainsFile": "/data/auth/domains.json",
     "projectsFile": "/data/auth/projects.json",
     "tokensFile": "/data/auth/tokens.json",
+    "sessionsFile": "/data/auth/sessions.json",
     "auditFile": "/data/auth/audit.jsonl",
     "auditLog": true,
     "maxTokenDays": 90,
@@ -106,7 +107,7 @@
       "editors": { "label": "Editors", "description": "Can create and edit documents", "color": "#2f6fb6" },
       "readers": { "label": "Readers", "description": "Read-only members", "color": "#3d8b5f" }
     },
-    "sessionIdleMinutes": 60,
+    "sessionIdleMinutes": 0,
     "sessionMaxHours": 168,
     "cookieSecure": true,
     "maxLoginFailures": 8,

@@ -227,10 +227,12 @@ before you share the site.
    and page rules also cover pages following them along `next`.
 
 Accounts, dynamic groups, and domain rules are stored in
-`.webdoc-auth/users.json`, `.webdoc-auth/groups.json`, and
-`.webdoc-auth/domains.json` (`auth.usersFile`, `auth.groupsFile`,
-`auth.domainsFile`). Keep that folder private and out of version control.
-Sessions live in memory, so a restart signs everyone out.
+`.webdoc-auth/users.json`, `.webdoc-auth/groups.json`,
+`.webdoc-auth/domains.json`, and `.webdoc-auth/sessions.json` (`auth.usersFile`,
+`auth.groupsFile`, `auth.domainsFile`, `auth.sessionsFile`). Keep that folder
+private and out of version control. Active sessions store only SHA-256 digests so
+sign-ins survive restarts for `sessionMaxHours` (set `"sessionsFile": false` for
+in-memory-only sessions).
 
 Other `auth` keys you may want:
 
@@ -241,7 +243,7 @@ Other `auth` keys you may want:
 | `publicRead` | `false` | Pages without an access rule can be read without signing in. |
 | `defaultGroups` | `[]` | Groups a newly registered account joins. |
 | `writeGroups` | `null` | Who may edit unrestricted pages. `null` means any signed-in account. |
-| `sessionIdleMinutes` / `sessionMaxHours` | `60` / `168` | Idle timeout (minutes) and absolute session lifetime (hours). |
+| `sessionMaxHours` / `sessionIdleMinutes` | `168` / `0` | Configurable login lifetime (hours, default 168h / 7 days) and optional idle timeout (`0` disables idle expiry). |
 | `passwordMinLength` | `10` | Minimum password length. |
 | `cookieSecure` | `false` | **Set `true` when the site is served over HTTPS.** |
 | `trustedProxies` | `[]` | Reverse proxies whose `X-Forwarded-For` header is believed. |
