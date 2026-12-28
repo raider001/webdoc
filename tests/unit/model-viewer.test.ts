@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { M4, boundsCenter, boundsRadius, emptyBounds, expandBounds, quatFromEulerXYZ, quatMul, quatSlerp } from '../../src/thirdpartyrenderer/model-viewer/math.js';
-import { evaluateAnimation, inspectRig, parseGlb } from '../../src/thirdpartyrenderer/model-viewer/gltf.js';
+import { defaultMaterial, evaluateAnimation, inspectRig, parseGlb } from '../../src/thirdpartyrenderer/model-viewer/gltf.js';
+import { mipLevelCount, textureKinds } from '../../src/thirdpartyrenderer/model-viewer/mipmaps.js';
 import { hexToLinearRgb, normalizeViewerOptions, resolveAssetUrl } from '../../src/thirdpartyrenderer/model-viewer/options.js';
+import { createBestRenderer } from '../../src/thirdpartyrenderer/model-viewer/webgpu-renderer.js';
 import { widgetDefinition } from '../../src/js/widgets.js';
 import '../../src/thirdpartyrenderer/model-viewer.js';
 
@@ -356,6 +358,115 @@ describe('model-viewer options & URL resolution', () => {
 
     const autoCfg = normalizeViewerOptions({ src: './unit.glb' }, 'Art/greyhive/air');
     expect(autoCfg.height).toBeUndefined();
+  });
+});
+
+interface FakeTexture {
+  size: number[];
+  mipLevelCount: number;
+  destroyed: boolean;
+  /** One entry per draw into a single level: [level, averaging kind]. */
+  mipDraws: Array<[number, string]>;
+}
+
+/** A WebGPU stand-in that records every texture and the mip passes drawn into it. */
+function fakeWebGpu(): { gpu: unknown; textures: FakeTexture[] } {
+  const textures: FakeTexture[] = [];
+  const noop = () => {};
+  const device = {
+    createShaderModule: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createBindGroup: () => ({}),
+    createSampler: () => ({}),
+    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createBuffer: () => ({ destroy: noop }),
+    createTexture: (desc: { size: number[]; mipLevelCount?: number }) => {
+      const tex: FakeTexture = { size: desc.size, mipLevelCount: desc.mipLevelCount ?? 1, destroyed: false, mipDraws: [] };
+      textures.push(tex);
+      return Object.assign(tex, {
+        createView: (view?: { baseMipLevel: number }) => ({ tex, level: view?.baseMipLevel }),
+        destroy: () => { tex.destroyed = true; },
+      });
+    },
+    createCommandEncoder: () => ({
+      beginRenderPass: (desc: { colorAttachments: Array<{ view: { tex: FakeTexture; level?: number } }> }) => ({
+        setPipeline: noop, setBindGroup: noop, setVertexBuffer: noop, setIndexBuffer: noop, drawIndexed: noop, end: noop,
+        draw: (_verts: number, _instances?: number, _firstVertex?: number, firstInstance = 0) => {
+          const target = desc.colorAttachments[0]?.view;
+          if (target?.level !== undefined) target.tex.mipDraws.push([target.level, ['data', 'color', 'normal'][firstInstance]]);
+        },
+      }),
+      finish: () => ({}),
+    }),
+    queue: { writeTexture: noop, writeBuffer: noop, submit: noop, copyExternalImageToTexture: noop },
+  };
+  const gpu = { requestAdapter: async () => ({ requestDevice: async () => device }), getPreferredCanvasFormat: () => 'bgra8unorm' };
+  return { gpu, textures };
+}
+
+describe('model-viewer WebGPU mip chains', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, 'gpu');
+  });
+
+  it('counts the levels of a full chain down to 1x1', () => {
+    expect(mipLevelCount(2048, 2048)).toBe(12);
+    expect(mipLevelCount(512, 1024)).toBe(11);
+    expect(mipLevelCount(300, 200)).toBe(9);
+    expect(mipLevelCount(1, 1)).toBe(1);
+  });
+
+  it('chooses how a texture is averaged from the material slots that read it', () => {
+    const mat = { ...defaultMaterial(), baseColorTexture: 0, normalTexture: 1, metallicRoughnessTexture: 2, occlusionTexture: 2, emissiveTexture: 3 };
+    expect(textureKinds([mat], 5)).toEqual(['color', 'normal', 'data', 'color', 'data']);
+    // Read as color by one material and as plain data by another: no single average suits both.
+    const reused = { ...defaultMaterial(), occlusionTexture: 0 };
+    expect(textureKinds([mat, reused, mat], 5)[0]).toBe('data');
+  });
+
+  it('gives embedded and external maps full chains, and frees them on a model switch and on destroy', async () => {
+    const { gpu, textures } = fakeWebGpu();
+    Object.defineProperty(navigator, 'gpu', { value: gpu, configurable: true });
+    vi.stubGlobal('createImageBitmap', async () => ({ width: 2048, height: 1024, close: () => {} }));
+    vi.stubGlobal('fetch', async () => new Response(new Uint8Array(4)));
+
+    const canvas = document.createElement('canvas');
+    canvas.getContext = (() => ({
+      configure: () => {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    })) as never;
+    const renderer = await createBestRenderer(canvas, { yaw: 0, pitch: 0, animate: false, autoRotate: false, showFloor: false, showGrid: false });
+    expect(renderer.backendName).toBe('WebGPU');
+
+    const parsed = parseGlb(makeSyntheticGlb());
+    parsed.images = [0, 1, 2, 3].map(() => ({ bytes: new Uint8Array(4), mimeType: 'image/png' }));
+    parsed.textures = [0, 1, 2, 3].map(source => ({ source, wrapS: 10497, wrapT: 10497 }));
+    Object.assign(parsed.materials[0], { baseColorTexture: 0, normalTexture: 1, metallicRoughnessTexture: 2, occlusionTexture: 2, emissiveTexture: 3 });
+
+    const { signal } = new AbortController();
+    const maps = () => textures.filter(t => t.size[0] === 2048);
+    const chain = (kind: string) => Array.from({ length: 11 }, (_, i) => [i + 1, kind]);
+
+    await renderer.setScene(parsed, signal);
+    const embedded = maps();
+    expect(embedded.map(t => t.mipLevelCount)).toEqual([12, 12, 12, 12]);
+    expect(embedded.map(t => t.mipDraws)).toEqual(['color', 'normal', 'data', 'color'].map(chain));
+
+    await renderer.loadExternalTextures({ albedo: 'a', normal: 'n', orm: 'o', emissive: 'e', teamEmissive: 't' }, signal);
+    const external = maps().slice(4);
+    expect(external.map(t => t.mipLevelCount)).toEqual([12, 12, 12, 12, 12]);
+    // The team mask is read as stored, unlike the emissive map it is named after.
+    expect(external.map(t => t.mipDraws)).toEqual(['color', 'normal', 'data', 'color', 'data'].map(chain));
+
+    await renderer.setScene(parsed, signal);
+    expect(embedded.every(t => t.destroyed)).toBe(true);
+    expect(maps().filter(t => !t.destroyed)).toHaveLength(9);
+
+    renderer.destroy();
+    expect(maps()).toHaveLength(13);
+    expect(maps().every(t => t.destroyed)).toBe(true);
   });
 });
 

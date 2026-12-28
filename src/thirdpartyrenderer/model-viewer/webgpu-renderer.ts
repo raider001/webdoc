@@ -6,6 +6,8 @@ import { M4, quatFromEulerXYZ, quatMul, quatNormalize } from './math.js';
 import type { Quat, Vec3 } from './math.js';
 import { defaultMaterial, evaluateAnimation, inspectRig, packPunctualLights } from './gltf.js';
 import type { GlbMaterial, ParsedGlb, RigInfo } from './gltf.js';
+import { createMipGenerator, mipLevelCount, textureKinds } from './mipmaps.js';
+import type { MapKind, MipGenerator } from './mipmaps.js';
 import type { ExternalTextures, ViewerScene } from './options.js';
 import { buildTerrainMesh, getNoiseLutData, NOISE_LUT_SIZE, SCENE_IDS } from './scenes.js';
 import { StudioRenderer } from './renderer.js';
@@ -208,7 +210,7 @@ struct PunctualLightsBuf {
 @group(0) @binding(4) var noiseTex: texture_2d<f32>;
 @group(0) @binding(5) var noiseSamp: sampler;
 @group(0) @binding(6) var teamEmiTex: texture_2d<f32>;
-@group(0) @binding(7) var linearClampSamp: sampler;
+@group(0) @binding(7) var teamEmiSamp: sampler;
 @group(0) @binding(8) var<uniform> pLights: PunctualLightsBuf;
 
 @group(1) @binding(0) var<uniform> draw: DrawUni;
@@ -492,7 +494,7 @@ fn fsMain(in: VsOut, @builtin(front_facing) frontFacing: bool) -> @location(0) v
   let ormSample = textureSample(ormTex, matSamp, in.uv);
   let nrmSample = textureSample(nrmTex, matSamp, in.uv);
   let emiSampleRaw = textureSample(emiTex, matSamp, in.uv);
-  let teamEmiSample = textureSample(teamEmiTex, linearClampSamp, in.uv);
+  let teamEmiSample = textureSample(teamEmiTex, teamEmiSamp, in.uv);
 
   let V = normalize(frame.camPos - in.worldPos);
   let KEY  = vec3<f32>(-5.5, 8.8,  8.2);
@@ -1243,8 +1245,8 @@ interface SharedWebGpuCore {
   repeatAnisoSamp: GpuAny;
   clampAnisoSamp: GpuAny;
   linearRepeatSamp: GpuAny;
-  linearClampSamp: GpuAny;
   shadowCompSamp: GpuAny;
+  mips: MipGenerator;
   ensureDummySkin: (vertCount: number) => GpuAny;
 }
 
@@ -1503,8 +1505,8 @@ async function getSharedWebGpuCore(): Promise<SharedWebGpuCore | null> {
         repeatAnisoSamp: device.createSampler({ addressModeU: 'repeat', addressModeV: 'repeat', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: 16 }),
         clampAnisoSamp: device.createSampler({ addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: 16 }),
         linearRepeatSamp: device.createSampler({ addressModeU: 'repeat', addressModeV: 'repeat', magFilter: 'linear', minFilter: 'linear' }),
-        linearClampSamp: device.createSampler({ addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', magFilter: 'linear', minFilter: 'linear' }),
         shadowCompSamp: device.createSampler({ compare: 'less-equal', magFilter: 'linear', minFilter: 'linear' }),
+        mips: createMipGenerator(device),
         ensureDummySkin,
       };
     } catch {
@@ -1579,6 +1581,14 @@ interface WgExternalTexSet {
   emissive?: { tex: GpuAny; view: GpuAny };
   teamEmissive?: { tex: GpuAny; view: GpuAny };
 }
+
+const EXTERNAL_KINDS: Record<keyof WgExternalTexSet, MapKind> = {
+  albedo: 'color',
+  normal: 'normal',
+  orm: 'data',
+  emissive: 'color',
+  teamEmissive: 'data', // red is a blend factor and green an intensity, neither gamma-encoded
+};
 
 export class WebGpuStudioRenderer {
   public readonly backendName: 'WebGL' | 'WebGPU' = 'WebGPU';
@@ -1873,7 +1883,7 @@ export class WebGpuStudioRenderer {
   }
 
   private buildFrameBindGroup(): GpuAny {
-    const { device, frameBgl, noiseView, linearRepeatSamp, linearClampSamp, shadowCompSamp, blackView } = this.core;
+    const { device, frameBgl, noiseView, linearRepeatSamp, clampAnisoSamp, shadowCompSamp, blackView } = this.core;
     return device.createBindGroup({
       layout: frameBgl,
       entries: [
@@ -1884,16 +1894,17 @@ export class WebGpuStudioRenderer {
         { binding: 4, resource: noiseView },
         { binding: 5, resource: linearRepeatSamp },
         { binding: 6, resource: this.externalTex.teamEmissive?.view || blackView },
-        { binding: 7, resource: linearClampSamp },
+        { binding: 7, resource: clampAnisoSamp },
         { binding: 8, resource: { buffer: this.lightsUbo } },
       ],
     });
   }
 
-  private uploadBitmapTex(bmp: ImageBitmap): { tex: GpuAny; view: GpuAny } {
-    const { device } = this.core;
+  private uploadBitmapTex(bmp: ImageBitmap, kind: MapKind): { tex: GpuAny; view: GpuAny } {
+    const { device, mips } = this.core;
     const tex = device.createTexture({
       size: [bmp.width, bmp.height, 1],
+      mipLevelCount: mipLevelCount(bmp.width, bmp.height),
       format: 'rgba8unorm',
       usage: GPUTextureUsageFlags.TEXTURE_BINDING | GPUTextureUsageFlags.COPY_DST | GPUTextureUsageFlags.RENDER_ATTACHMENT,
     });
@@ -1902,6 +1913,7 @@ export class WebGpuStudioRenderer {
       { texture: tex },
       [bmp.width, bmp.height],
     );
+    mips.generate(tex, kind);
     return { tex, view: tex.createView() };
   }
 
@@ -1958,7 +1970,7 @@ export class WebGpuStudioRenderer {
       const bmp = await decodeBitmap(new Uint8Array(buf), res.headers.get('content-type') || 'image/png');
       if (signal.aborted || this.destroyed) { bmp.close(); return; }
       this.externalTex[key]?.tex.destroy();
-      this.externalTex[key] = this.uploadBitmapTex(bmp);
+      this.externalTex[key] = this.uploadBitmapTex(bmp, EXTERNAL_KINDS[key]);
       bmp.close();
     }));
 
@@ -1995,10 +2007,11 @@ export class WebGpuStudioRenderer {
 
     this.disposeScene();
 
-    const textures = parsed.textures.map(tx => {
+    const kinds = textureKinds(parsed.materials, parsed.textures.length);
+    const textures = parsed.textures.map((tx, i) => {
       const bmp = tx.source >= 0 ? decoded[tx.source] : null;
       if (!bmp) return null;
-      const uploaded = this.uploadBitmapTex(bmp);
+      const uploaded = this.uploadBitmapTex(bmp, kinds[i]);
       const repeat = tx.wrapS === 10497 && tx.wrapT === 10497;
       return { ...uploaded, repeat };
     });
